@@ -25,11 +25,11 @@ extension GCP.Spanner {
                 name: name,
                 type: "gcp:spanner:Database",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "instance": instance.name,
                     "name": tokenize(context.gcpStage, name, maxLength: 30),
                     "databaseDialect": dialect.rawValue,
-                    "ddls": schema,
+                    "ddls": GCP.literal(schema, context: context),
                     "versionRetentionPeriod": versionRetentionPeriod,
                     "deletionProtection": deletionProtection ?? context.isProduction,
                 ],
@@ -49,14 +49,6 @@ extension GCP.Spanner.Database {
 }
 
 extension GCP.Spanner.Database: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.spannerDatabaseUser.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [database.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "spanner",
@@ -74,13 +66,13 @@ extension GCP.Spanner.Database: GCPLinkable {
             name: "\(database.chosenName)-database-user-\(serviceAccount.resource.chosenName)",
             type: "gcp:spanner:DatabaseIAMMember",
             properties: [
-                "project": database.context.gcpProjectID,
+                "project": database.gcpProjectID,
                 "instance": instance.name,
                 "database": name,
                 "role": GCP.IAMRole.spannerDatabaseUser.rawValue,
                 "member": serviceAccount.member,
             ],
-            options: database.options,
+            options: GCP.derivedOptions(database.options),
             context: database.context
         )
         return [grant]

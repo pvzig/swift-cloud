@@ -78,43 +78,43 @@ extension AWS {
 
             let dockerFilePath = Docker.Dockerfile.filePath(name)
 
-            self.environment = Environment(environment, shape: .nameValueList)
+            self.environment = Environment(environment, shape: .nameValueList, context: context)
             self.environment["PORT"] = "\(instancePort)"
 
             cluster = AWS.Cluster(
                 "\(name)-cluster",
-                options: options
+                options: options, context: context
             )
 
             dockerImage = DockerImage(
                 "\(name)-image",
-                imageRepository: .shared(options: options),
+                imageRepository: .shared(options: options, context: context),
                 dockerFilePath: dockerFilePath,
-                options: options
+                options: options, context: context
             )
 
             role = AWS.Role(
                 "\(name)-role",
                 service: "ecs-tasks.amazonaws.com",
-                options: options
+                options: options, context: context
             )
 
             loadBalancerSecurityGroup = AWS.SecurityGroup(
                 "\(name)-lbsg",
                 ingress: .all,
                 egress: .all,
-                options: options
+                options: options, context: context
             )
 
             instanceSecurityGroup = AWS.SecurityGroup(
                 "\(name)-tsg",
                 ingress: [.securityGroup(loadBalancerSecurityGroup)],
                 egress: .all,
-                options: options
+                options: options, context: context
             )
 
             secureDomainName = domainName.map {
-                AWS.SecureDomainName(domainName: $0)
+                AWS.SecureDomainName(domainName: $0, context: context)
             }
 
             applicationLoadBalancer = Resource(
@@ -140,7 +140,7 @@ extension AWS {
                 maxNameLength: 24
             )
 
-            let vpc = vpc ?? AWS.VPC.default(options: options)
+            let vpc = vpc ?? AWS.VPC.default(options: options, context: context)
 
             service = Resource(
                 name: "\(name)-service",

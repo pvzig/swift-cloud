@@ -73,41 +73,65 @@ extension GCP {
             let ipv4Enabled = publicIPv4 ?? (vpc == nil)
             let privateDependencies: [any ResourceProvider] =
                 vpc.map { [$0.privateServiceConnection] } ?? []
+            let projectID = GCP.projectID(options: options, context: context)
+            let region = GCP.resolvedRegion(location, options: options, context: context).rawValue
+
+            /// Settings shared by the primary and its read replicas.
+            func settings(primary: Bool) -> AnyEncodable {
+                var settings: [String: AnyEncodable] = [
+                    "tier": AnyEncodable(tier),
+                    "edition": AnyEncodable(edition.rawValue),
+                    "databaseFlags": AnyEncodable(
+                        iamAuthenticationEnabled
+                            ? [["name": engine.iamAuthenticationFlag, "value": "on"]]
+                            : nil
+                    ),
+                    "ipConfiguration": [
+                        "ipv4Enabled": ipv4Enabled,
+                        "privateNetwork": AnyEncodable(vpc?.network.id),
+                        "enablePrivatePathForGoogleCloudServices": vpc != nil,
+                    ],
+                ]
+                if primary {
+                    settings["availabilityType"] = AnyEncodable(availability.rawValue)
+                    settings["backupConfiguration"] = [
+                        "enabled": backupsEnabled,
+                        "pointInTimeRecoveryEnabled": engine.isPostgres
+                            ? backupsEnabled && pointInTimeRecoveryEnabled
+                            : nil,
+                        "binaryLogEnabled": engine.isMySQL
+                            ? backupsEnabled && pointInTimeRecoveryEnabled
+                            : nil,
+                    ]
+                }
+                return AnyEncodable(settings)
+            }
+
+            // Cloud SQL reserves a deleted instance's name for up to a week and
+            // requires names to start with a letter. An explicit name built from
+            // the GCP stage and a random suffix satisfies both. The suffix is
+            // regenerated when the region or the engine family changes, since
+            // neither can change in place. A version upgrade within one family
+            // happens in place and keeps the name.
+            let engineFamily = engine.isPostgres ? "postgres" : "mysql"
+            func instanceName(_ parts: String...) -> Output<String> {
+                GCP.uniqueName(
+                    tokenize(([context.gcpStage, name] + parts).joined(separator: " "), maxLength: 40),
+                    resourceName: ([name] + parts + ["instance"]).joined(separator: "-"),
+                    keepers: ["region": region, "engine": engineFamily],
+                    context: context
+                )
+            }
 
             instance = Resource(
                 name: name,
                 type: "gcp:sql:DatabaseInstance",
                 properties: [
-                    "project": context.gcpProjectID,
-                    "region": GCP.resolvedRegion(location, options: options, context: context).rawValue,
+                    "project": projectID,
+                    "name": instanceName(),
+                    "region": region,
                     "databaseVersion": engine.databaseVersion,
-                    "settings": [
-                        "tier": tier,
-                        "edition": edition.rawValue,
-                        "availabilityType": availability.rawValue,
-                        "databaseFlags": iamAuthenticationEnabled
-                            ? [
-                                [
-                                    "name": engine.iamAuthenticationFlag,
-                                    "value": "on",
-                                ]
-                            ]
-                            : nil,
-                        "ipConfiguration": [
-                            "ipv4Enabled": ipv4Enabled,
-                            "privateNetwork": AnyEncodable(vpc?.network.id),
-                            "enablePrivatePathForGoogleCloudServices": vpc != nil,
-                        ],
-                        "backupConfiguration": [
-                            "enabled": backupsEnabled,
-                            "pointInTimeRecoveryEnabled": engine.isPostgres
-                                ? backupsEnabled && pointInTimeRecoveryEnabled
-                                : nil,
-                            "binaryLogEnabled": engine.isMySQL
-                                ? backupsEnabled && pointInTimeRecoveryEnabled
-                                : nil,
-                        ],
-                    ],
+                    "settings": settings(primary: true),
                     "deletionProtection": deletionProtection ?? context.isProduction,
                 ],
                 options: options,
@@ -119,7 +143,7 @@ extension GCP {
                 name: "\(name)-database",
                 type: "gcp:sql:Database",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "name": self.databaseName,
                     "instance": instance.name,
                 ],
@@ -134,31 +158,12 @@ extension GCP {
                     name: "\(name)-read-replica-\(index + 1)",
                     type: "gcp:sql:DatabaseInstance",
                     properties: [
-                        "project": context.gcpProjectID,
-                        "region": GCP.resolvedRegion(
-                            location,
-                            options: options,
-                            context: context
-                        ).rawValue,
+                        "project": projectID,
+                        "name": instanceName("read", "replica", "\(index + 1)"),
+                        "region": region,
                         "databaseVersion": engine.databaseVersion,
                         "masterInstanceName": primaryInstance.name,
-                        "settings": [
-                            "tier": tier,
-                            "edition": edition.rawValue,
-                            "databaseFlags": iamAuthenticationEnabled
-                                ? [
-                                    [
-                                        "name": engine.iamAuthenticationFlag,
-                                        "value": "on",
-                                    ]
-                                ]
-                                : nil,
-                            "ipConfiguration": [
-                                "ipv4Enabled": ipv4Enabled,
-                                "privateNetwork": AnyEncodable(vpc?.network.id),
-                                "enablePrivatePathForGoogleCloudServices": vpc != nil,
-                            ],
-                        ],
+                        "settings": settings(primary: false),
                         "deletionProtection": deletionProtection ?? context.isProduction,
                     ],
                     options: options,
@@ -249,9 +254,9 @@ extension GCP.SQLDatabase {
     private func connectionAccessGrants(
         for serviceAccount: GCP.ServiceAccount
     ) -> [any ResourceProvider] {
-        var grants: [any ResourceProvider] = [serviceAccount.projectRole(.cloudSQLClient)]
+        var grants: [any ResourceProvider] = [serviceAccount.projectRole(.cloudSQLClient, on: instance)]
         if iamAuthenticationEnabled {
-            grants.append(serviceAccount.projectRole(.cloudSQLInstanceUser))
+            grants.append(serviceAccount.projectRole(.cloudSQLInstanceUser, on: instance))
             grants.append(createIAMUser(for: serviceAccount))
         }
         return grants
@@ -264,28 +269,28 @@ extension GCP.SQLDatabase {
             "IAM database users require iamAuthenticationEnabled"
         )
         let resourceName = "\(instance.chosenName)-iam-user-\(serviceAccount.resource.chosenName)"
-        // PostgreSQL omits this suffix; MySQL's creation API requires the full email.
+        // PostgreSQL omits this suffix; MySQL's creation API requires the full
+        // email. The email is known when the project is generated, so the
+        // username needs no deployment-time string function.
+        let email = serviceAccount.literalEmail
         let username =
-            if engine.isPostgres {
-                Strings.trimSuffix(
-                    serviceAccount.email,
-                    suffix: ".gserviceaccount.com",
-                    name: "\(instance.chosenName)-\(serviceAccount.resource.chosenName)-iam-username",
-                    context: instance.context
-                ).result
-            } else {
-                serviceAccount.email
-            }
+            engine.isPostgres
+            ? String(email.dropLast(".gserviceaccount.com".count))
+            : email
         return GCP.sharedResource(
             name: resourceName,
             type: "gcp:sql:User",
             properties: [
-                "project": instance.context.gcpProjectID,
+                "project": instance.gcpProjectID,
                 "name": username,
                 "instance": instance.name,
                 "type": "CLOUD_IAM_SERVICE_ACCOUNT",
+                // PostgreSQL cannot drop a role that owns objects or holds grants,
+                // which an application's database user usually does. Removing the
+                // link leaves the role in the database instead of failing.
+                "deletionPolicy": engine.isPostgres ? "ABANDON" : nil,
             ],
-            options: instance.options,
+            options: GCP.derivedOptions(instance.options),
             context: instance.context,
             dependsOn: [instance, serviceAccount]
         )
@@ -293,18 +298,6 @@ extension GCP.SQLDatabase {
 }
 
 extension GCP.SQLDatabase: GCPLinkable {
-    public var actions: [String] {
-        var actions = [GCP.IAMRole.cloudSQLClient.rawValue]
-        if iamAuthenticationEnabled {
-            actions.append(GCP.IAMRole.cloudSQLInstanceUser.rawValue)
-        }
-        return actions
-    }
-
-    public var resources: [Output<String>] {
-        [instance.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "sqldb",

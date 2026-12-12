@@ -21,7 +21,9 @@ struct SQLDatabaseTests {
 
         let instance = try properties(type: "gcp:sql:DatabaseInstance", in: context)
         #expect(instance["databaseVersion"] as? String == "POSTGRES_16")
-        #expect(instance["name"] == nil)
+        // Explicit, letter-led names with a random suffix, because Cloud SQL
+        // reserves deleted instance names for up to a week.
+        #expect(instance["name"] as? String == "production-main-${production-main-instance-name-suffix.hex}")
         #expect(instance["region"] as? String == "us-east1")
         #expect(instance["deletionProtection"] as? Bool == true)
 
@@ -41,10 +43,44 @@ struct SQLDatabaseTests {
 
         let user = try properties(type: "gcp:sql:User", in: context)
         #expect(user["type"] as? String == "CLOUD_IAM_SERVICE_ACCOUNT")
-        #expect(
-            user["name"] as? String
-                == "${production-main-backend-service-account-iam-username.result}"
-        )
+        // PostgreSQL IAM usernames drop the domain suffix, which is known when the
+        // project is generated, so no string function is needed.
+        #expect(user["name"] as? String == "production-backend@example-project.iam")
+        #expect(user["deletionPolicy"] as? String == "ABANDON")
+        #expect(context.store.variables.isEmpty)
+    }
+
+    @Test("Instances on digit-led stages get valid names")
+    func digitLedStageNames() throws {
+        let context = makeContext(stage: "123-fix-login")
+        let database = GCP.SQLDatabase("db", readReplicaCount: 1, context: context)
+
+        for instance in [database.instance] + database.readReplicas {
+            let name = try #require(try properties(of: instance)["name"] as? String)
+            #expect(name.hasPrefix(context.gcpStage))
+            #expect(name.first?.isLetter == true)
+        }
+        let suffixes = context.store.resources.filter { $0.type == "random:RandomId" }
+        #expect(suffixes.count == 2)
+        let suffix = try #require(suffixes.first)
+        let keepers = try #require(try properties(of: suffix)["keepers"] as? [String: Any])
+        #expect(keepers["region"] as? String == "us-east1")
+        #expect(keepers["engine"] as? String == "postgres")
+    }
+
+    @Test("Link grants land in the database's project")
+    func crossProjectGrants() throws {
+        let context = makeContext()
+        let data = GCP.Provider("data", projectID: "data-project", context: context)
+        let serviceAccount = GCP.ServiceAccount("backend", context: context)
+        _ = GCP.SQLDatabase("main", options: .provider(data), context: context)
+            .allowConnections(from: serviceAccount)
+
+        let grants = context.store.resources.filter { $0.type == "gcp:projects:IAMMember" }
+        #expect(grants.count == 2)
+        for grant in grants {
+            #expect(try properties(of: grant)["project"] as? String == "data-project")
+        }
     }
 
     @Test(
@@ -78,7 +114,8 @@ struct SQLDatabaseTests {
             .allowConnections(from: serviceAccount)
 
         let user = try properties(type: "gcp:sql:User", in: context)
-        #expect(user["name"] as? String == serviceAccount.email.description)
+        #expect(user["name"] as? String == "testing-backend@example-project.iam.gserviceaccount.com")
+        #expect(user["deletionPolicy"] as? String == nil)
         #expect(user["type"] as? String == "CLOUD_IAM_SERVICE_ACCOUNT")
         #expect(context.store.variables.isEmpty)
     }
@@ -103,7 +140,7 @@ struct SQLDatabaseTests {
     }
 
     @Test("Password-auth databases do not create invalid IAM database users")
-    func passwordAuthenticationLink() {
+    func passwordAuthenticationLink() throws {
         let context = makeContext()
         let runtime = GCP.ServiceAccount("backend", context: context)
         let database = GCP.SQLDatabase(
@@ -121,7 +158,8 @@ struct SQLDatabaseTests {
         #expect(context.store.resources.contains { $0.type == "gcp:sql:User" } == false)
         let roles = context.store.resources.filter { $0.type == "gcp:projects:IAMMember" }
         #expect(roles.count == 1)
-        #expect(database.actions == ["roles/cloudsql.client"])
+        let grant = try properties(type: "gcp:projects:IAMMember", in: context)
+        #expect(grant["role"] as? String == "roles/cloudsql.client")
     }
 
     @Test("Cloud SQL rejects configurations without a viable network path")

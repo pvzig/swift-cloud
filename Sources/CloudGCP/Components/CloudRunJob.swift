@@ -6,6 +6,13 @@ extension GCP {
         public let job: Resource
         public let serviceAccount: ServiceAccount?
         public let environment: Environment
+        public let jobName: String
+        public let location: Region
+
+        /// Canonical job identifier, known before deployment.
+        public var id: String {
+            "projects/\(job.gcpProjectID)/locations/\(location.rawValue)/jobs/\(jobName)"
+        }
 
         public var name: Output<String> {
             job.name
@@ -48,19 +55,21 @@ extension GCP {
                 "timeout must be between 1 second and 7 days"
             )
             CloudRunService.validateResourceLimits(cpu: cpu, memory: memory)
-            CloudRunService.validateSecretEnvironment(secretEnvironment)
+            CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
+            let region = CloudRunService.resolvedRegion(location, vpc: vpc, options: options, context: context)
 
             self.serviceAccount = serviceAccount
             self.environment = Environment(environment, shape: .nameValueList, context: context)
 
-            let jobName = tokenize(context.gcpStage, name, maxLength: 49)
+            self.location = region
+            jobName = tokenize(context.gcpStage, name, maxLength: 49)
             job = Resource(
                 name: name,
                 type: "gcp:cloudrunv2:Job",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": jobName,
-                    "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
+                    "location": region.rawValue,
                     "deletionProtection": deletionProtection,
                     "template": [
                         "taskCount": taskCount,
@@ -70,25 +79,23 @@ extension GCP {
                             "maxRetries": maximumRetries,
                             "timeout": timeout.protobufString,
                             "containers": [
-                                [
-                                    "name": "job",
-                                    "image": image,
-                                    "commands": command,
-                                    "args": arguments,
-                                    "envs": AnyEncodable(
+                                CloudRunService.containerProperties(
+                                    name: "job",
+                                    image: image,
+                                    cpu: cpu,
+                                    memory: memory,
+                                    environment: AnyEncodable(
                                         CloudRunEnvironment(
                                             environment: self.environment,
-                                            secrets: secretEnvironment
+                                            secrets: secretEnvironment,
+                                            context: context
                                         )
                                     ),
-                                    "resources": [
-                                        "limits": [
-                                            "cpu": "\(cpu)",
-                                            "memory": memory,
-                                        ]
-                                    ],
-                                    "volumeMounts": volumeMounts.map(\.properties),
-                                ]
+                                    command: command,
+                                    arguments: arguments,
+                                    volumeMounts: volumeMounts,
+                                    context: context
+                                )
                             ],
                             "volumes": volumes.map(\.properties),
                             "vpcAccess": CloudRunService.vpcAccessProperties(vpc, egress: vpcEgress),
@@ -104,22 +111,38 @@ extension GCP {
 
 extension GCP.CloudRunJob {
     /// Grants a service account permission to execute this job.
+    ///
+    /// - Parameter withOverrides: Whether executions may override the job's
+    ///   arguments, environment, task count, or timeout, which requires
+    ///   `run.jobs.runWithOverrides` in addition to `run.jobs.run`.
     @discardableResult
-    public func allowExecution(from serviceAccount: GCP.ServiceAccount) -> Self {
-        _ = GCP.sharedResource(
-            name: "\(job.chosenName)-invoker-\(serviceAccount.resource.chosenName)",
+    public func allowExecution(
+        from serviceAccount: GCP.ServiceAccount,
+        withOverrides: Bool = false
+    ) -> Self {
+        _ = executionGrant(to: serviceAccount, withOverrides: withOverrides)
+        return self
+    }
+
+    private func executionGrant(
+        to serviceAccount: GCP.ServiceAccount,
+        withOverrides: Bool = false
+    ) -> Resource {
+        let role: GCP.IAMRole = withOverrides ? .runJobsExecutorWithOverrides : .runInvoker
+        let bindingName = withOverrides ? "executor-with-overrides" : "invoker"
+        return GCP.sharedResource(
+            name: "\(job.chosenName)-\(bindingName)-\(serviceAccount.resource.chosenName)",
             type: "gcp:cloudrunv2:JobIamMember",
             properties: [
-                "project": job.context.gcpProjectID,
+                "project": job.gcpProjectID,
                 "location": job.output.keyPath("location"),
                 "name": name,
-                "role": GCP.IAMRole.runInvoker.rawValue,
+                "role": role.rawValue,
                 "member": serviceAccount.member,
             ],
-            options: job.options,
+            options: GCP.derivedOptions(job.options),
             context: job.context
         )
-        return self
     }
 }
 
@@ -135,7 +158,25 @@ extension GCP.CloudRunJob: EnvironmentProvider, GCPRoleProvider {
         return serviceAccount
     }
 
-    public var gcpContext: Context {
-        job.context
+}
+
+extension GCP.CloudRunJob: GCPLinkable {
+    public var properties: LinkProperties? {
+        .init(
+            type: "job",
+            name: job.chosenName,
+            properties: [
+                "name": jobName,
+                "id": id,
+                "project": job.gcpProjectID,
+                "location": location.rawValue,
+            ]
+        )
+    }
+
+    /// Linking grants execution without overrides. Inspection and execution
+    /// overrides require separate, explicit permissions.
+    public func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider] {
+        [executionGrant(to: serviceAccount)]
     }
 }

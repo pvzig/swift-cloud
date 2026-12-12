@@ -5,6 +5,42 @@ import Testing
 
 @Suite("GCP Scheduler")
 struct SchedulerTests {
+    @Test("HTTP targets preserve the request independently of authentication", arguments: [false, true])
+    func httpTarget(usesOAuth: Bool) throws {
+        let context = makeContext()
+        let uri = "https://example.com/run"
+        let headers = ["X-Template": "${VALUE}"]
+        let target: GCP.SchedulerJob.Target
+        if usesOAuth {
+            let account = GCP.ServiceAccount("scheduler", context: context)
+            target = .oauthHTTP(
+                uri: uri, method: .post, serviceAccount: account, scope: "scope",
+                headers: headers, bodyBase64: "e30="
+            )
+        } else {
+            target = .http(
+                uri: uri, method: .post, serviceAccount: nil, audience: nil,
+                headers: headers, bodyBase64: "e30="
+            )
+        }
+        let scheduler = GCP.SchedulerJob("report", schedule: "* * * * *", target: target, context: context)
+        let job = try properties(of: scheduler.job)
+        let http = try #require(job["httpTarget"] as? [String: Any])
+        #expect(job["attemptDeadline"] as? String == "180s")
+        #expect(http["uri"] as? String == uri)
+        #expect(http["httpMethod"] as? String == "POST")
+        #expect(http["headers"] as? [String: String] == ["X-Template": "$${VALUE}"])
+        #expect(http["body"] as? String == "e30=")
+        #expect(http["oidcToken"] == nil)
+        if usesOAuth {
+            let token = try #require(http["oauthToken"] as? [String: String])
+            #expect(token["serviceAccountEmail"] == "${testing-scheduler-service-account.email}")
+            #expect(token["scope"] == "scope")
+        } else {
+            #expect(http["oauthToken"] == nil)
+        }
+    }
+
     @Test("Scheduler invokes Cloud Run with an OIDC token and retry policy")
     func cloudRunTarget() throws {
         let context = makeContext()
@@ -39,8 +75,8 @@ struct SchedulerTests {
 
         let retry = try #require(job["retryConfig"] as? [String: Any])
         #expect(retry["retryCount"] as? Int == 3)
-        #expect(retry["minBackoffDuration"] as? String == "0.5s")
-        #expect(retry["maxBackoffDuration"] as? String == "1.25s")
+        #expect(retry["minBackoffDuration"] as? String == "0.500s")
+        #expect(retry["maxBackoffDuration"] as? String == "1.250s")
         #expect(context.store.resources.contains { $0.type == "gcp:cloudrunv2:ServiceIamMember" })
     }
 

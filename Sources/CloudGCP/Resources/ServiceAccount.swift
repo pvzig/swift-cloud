@@ -4,6 +4,18 @@ extension GCP {
     public struct ServiceAccount: GCPResourceProvider {
         public let resource: Resource
 
+        /// The account ID, the part of the email address before `@`.
+        public let accountID: String
+
+        /// The project that owns the account.
+        public let projectID: String
+
+        /// The email address, known when the project is generated. Prefer
+        /// ``email`` when a dependency on the account resource is wanted.
+        var literalEmail: String {
+            "\(accountID)@\(projectID).iam.gserviceaccount.com"
+        }
+
         public var email: Output<String> {
             resource.output.keyPath("email")
         }
@@ -25,11 +37,13 @@ extension GCP {
                 "service account IDs must contain between 6 and 30 characters"
             )
 
+            self.accountID = accountID
+            self.projectID = GCP.projectID(options: options, context: context)
             resource = Resource(
                 name: "\(name)-service-account",
                 type: "gcp:serviceaccount:Account",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "accountId": accountID,
                     "displayName": displayName,
                     "description": description,
@@ -42,25 +56,26 @@ extension GCP {
 }
 
 extension GCP.ServiceAccount {
-    /// Returns the project-scoped IAM member for `role`, creating it once per identity.
+    /// Returns the project-scoped IAM member for `role`, creating it once per
+    /// identity and project.
     ///
     /// Google project IAM is a single read-modify-write policy document, so a role
     /// must be owned by exactly one resource. Callers that need the resource itself,
     /// for example to order a dependent resource behind the grant, should use this
     /// rather than declaring their own `gcp:projects:IAMMember`.
+    ///
+    /// - Parameter resource: The resource the role grants access to. The binding
+    ///   is created in that resource's project, which may differ from the
+    ///   account's own project. Defaults to the account's project.
     @discardableResult
-    public func projectRole(_ role: GCP.IAMRole) -> Resource {
-        let roleName = "\(resource.chosenName)-\(tokenize(role.rawValue))-project-role"
-        return GCP.sharedResource(
-            name: roleName,
-            type: "gcp:projects:IAMMember",
-            properties: [
-                "project": resource.context.gcpProjectID,
-                "role": role.rawValue,
-                "member": member,
-            ],
-            options: resource.options,
-            context: resource.context
+    public func projectRole(_ role: GCP.IAMRole, on resource: Resource? = nil) -> Resource {
+        let target = resource ?? self.resource
+        return GCP.projectRoleGrant(
+            role,
+            member: member,
+            bindingName: self.resource.chosenName,
+            options: target.options,
+            context: target.context
         )
     }
 
@@ -95,7 +110,7 @@ extension GCP.ServiceAccount {
                 "role": role.rawValue,
                 "member": member,
             ],
-            options: resource.options,
+            options: GCP.derivedOptions(resource.options),
             context: resource.context
         )
     }

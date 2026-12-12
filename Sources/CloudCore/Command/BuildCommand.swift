@@ -14,15 +14,24 @@ extension Command {
             let spinner = UI.spinner(label: "Building")
             do {
                 _ = try await context.project.build()
-                try writeSDKResources(.init(context.store.links.values))
-                for build in context.store.builds {
-                    try await build(context)
-                }
+                try await context.prepareAssets()
+                try await context.buildTargets()
                 spinner.stop()
             } catch {
                 spinner.stop()
                 throw error
             }
         }
+    }
+}
+
+extension Context {
+    func prepareAssets() async throws {
+        for prepare in store.preparations { try await prepare(self) }
+    }
+
+    func buildTargets() async throws {
+        try writeSDKResources(Array(store.links.values))
+        for build in store.builds { try await build(self) }
     }
 }

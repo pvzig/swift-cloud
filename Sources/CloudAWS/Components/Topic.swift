@@ -34,7 +34,7 @@ extension AWS.Topic {
 
         function.grantInvokePermission(to: topic, principal: "sns.amazonaws.com")
 
-        let _ = Resource(
+        _ = Resource.shared(
             name: "\(topic.chosenName)-\(function.function.chosenName)-subscription",
             type: "aws:sns:TopicSubscription",
             properties: [
@@ -53,7 +53,7 @@ extension AWS.Topic {
 extension AWS.Topic {
     @discardableResult
     public func subscribe(_ queue: AWS.Queue) -> AWS.Topic {
-        let _ = Resource(
+        _ = Resource.shared(
             name: "\(topic.chosenName)-\(queue.queue.chosenName)-subscription",
             type: "aws:sns:TopicSubscription",
             properties: [

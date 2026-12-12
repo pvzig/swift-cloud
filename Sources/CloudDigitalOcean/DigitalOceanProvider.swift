@@ -6,8 +6,8 @@ extension Provider {
     ) -> Self {
         return .init(
             plugin: .digitalocean,
-            configuration: [
-                "token": token
+            settings: [
+                "token": .secret(token)
             ],
             dependencies: []
         )
@@ -20,18 +20,21 @@ extension DigitalOcean {
 
         public let token: String?
 
+        let tokenReference: String?
+
         public init(
             _ name: String,
             token: String? = nil,
             context: Context = .current
         ) {
             self.token = token
+            self.tokenReference = context.store.projectSecret(token, owner: "digitalocean:\(name)", property: "token")
 
             resource = Resource(
                 name: name,
                 type: "pulumi:providers:digitalocean",
                 properties: [
-                    "token": token
+                    "token": tokenReference
                 ],
                 options: nil,
                 context: context

@@ -158,7 +158,7 @@ extension UI {
                 line
                 .split(separator: .newlineSequence)
                 .map { sanitizeLine($0.description) }
-                .map { $0.prefix(cli.size.width - 10) }
+                .map { $0.prefix(max(0, cli.size.width - 10)) }
                 .filter { !$0.isEmpty }
 
             guard !lines.isEmpty else {

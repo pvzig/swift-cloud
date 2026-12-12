@@ -5,6 +5,16 @@ import Testing
 
 @Suite("GCP storage and linking")
 struct StorageAndLinkingTests {
+    @Test("GCP link metadata does not provide an AWS IAM policy")
+    func providerSpecificAuthorization() {
+        let context = makeContext()
+        let topic: any LinkMetadataProvider = GCP.Topic("events", context: context)
+        #expect((topic is any Linkable) == false)
+        #expect(topic.environmentVariables["TOPIC_EVENTS_PROJECT"]?.description == "example-project")
+        _ = topic.linked(context: context)
+        #expect(context.store.links["topic:events"] != nil)
+    }
+
     @Test("Cloud Run links grant native IAM roles and encode environment metadata")
     func links() throws {
         let context = makeContext()
@@ -152,6 +162,29 @@ struct StorageAndLinkingTests {
         #expect(names.contains("${testing-events-push-subscriber-backend-service-account}") == false)
         #expect(context.store.resources.contains { $0.type == "gcp:cloudtasks:QueueIamMember" })
         #expect(context.store.resources.contains { $0.type == "gcp:pubsub:SubscriptionIAMMember" })
+
+        // The queue and subscription reference the service, so the service's
+        // environment must not reference them back. Link values are built from
+        // names known at generation time and the queue's random name suffix.
+        let environment = service.environment.values.values.map(\.description)
+        #expect(environment.contains { $0.contains("${testing-jobs.") } == false)
+        #expect(environment.contains { $0.contains("${testing-events-push.") } == false)
+        #expect(service.environment.values["SUBSCRIPTION_EVENTS_PUSH_NAME"]?.description == "testing-events-push")
+        #expect(
+            service.environment.values["QUEUE_JOBS_ID"]?.description
+                == "projects/example-project/locations/us-east1/queues/testing-jobs-${testing-jobs-queue-name-suffix.hex}"
+        )
+
+        // A consumer the queue does not deliver to still waits for its grants.
+        let producer = GCP.CloudRunService(
+            "producer",
+            image: "us-docker.pkg.dev/example/producer:latest",
+            serviceAccount: GCP.ServiceAccount("producer", context: context),
+            context: context
+        ).link(queue)
+        let producerDependencies =
+            producer.service.pulumiProjectResources().values.first?.options?.dependsOn ?? []
+        #expect(producerDependencies.map(\.description) == ["${testing-jobs-enqueuer-producer-service-account}"])
     }
 
     @Test("linkTo grants access and injects environment metadata")

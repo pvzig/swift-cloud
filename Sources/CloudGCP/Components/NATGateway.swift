@@ -13,7 +13,6 @@ extension GCP {
         public init(
             _ name: String,
             vpc: VPC,
-            location: Region? = nil,
             minimumPortsPerVM: Int = 64,
             endpointIndependentMappingEnabled: Bool = true,
             logging: Logging = .errorsOnly,
@@ -21,18 +20,14 @@ extension GCP {
             context: Context = .current
         ) {
             precondition(minimumPortsPerVM > 0, "minimumPortsPerVM must be greater than zero")
-            let selectedLocation = location ?? vpc.location
-            precondition(
-                selectedLocation == vpc.location,
-                "Cloud NAT must use the VPC subnet's region"
-            )
-            let region = selectedLocation.rawValue
+            // Cloud NAT serves the VPC's regional subnet, so it uses that region.
+            let region = vpc.location.rawValue
 
             router = Resource(
                 name: "\(name)-router",
                 type: "gcp:compute:Router",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, "router", maxLength: 63),
                     "network": vpc.network.id,
                     "region": region,
@@ -45,7 +40,7 @@ extension GCP {
                 name: name,
                 type: "gcp:compute:RouterNat",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, maxLength: 63),
                     "router": router.name,
                     "region": region,

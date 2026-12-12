@@ -58,7 +58,7 @@ extension AWS {
                 )
             }
 
-            self.environment = Environment(environment, shape: .keyValue)
+            self.environment = Environment(environment, shape: .keyValue, context: context)
 
             dockerImage =
                 switch packageType {
@@ -67,16 +67,16 @@ extension AWS {
                 case .image:
                     DockerImage(
                         "\(name)-image",
-                        imageRepository: .shared(options: options),
+                        imageRepository: .shared(options: options, context: context),
                         dockerFilePath: dockerFilePath,
-                        options: options
+                        options: options, context: context
                     )
                 }
 
             role = AWS.Role(
                 "\(name)-role",
                 service: "lambda.amazonaws.com",
-                options: options
+                options: options, context: context
             )
 
             rolePolicyAttachment = Resource(
@@ -158,8 +158,7 @@ extension AWS {
                         "action": "lambda:InvokeFunction",
                         "function": function.arn,
                         "principal": "*",
-                            // TODO: Enable when Pulumi supports function url invocation context
-                            // "invokedViaFunctionUrl": true,
+                        "invokedViaFunctionUrl": true,
                     ],
                     options: options,
                     context: context
@@ -171,10 +170,16 @@ extension AWS {
                 switch build {
                 case .docker:
                     swiftBuildDirectory = architecture.swiftBuildLinuxDirectory
-                    try await ctx.builder.buildAmazonLinux(targetName: targetName, architecture: architecture, buildOptions: buildOptions)
+                    try await ctx.builder.buildAmazonLinux(
+                        targetName: targetName,
+                        architecture: architecture,
+                        buildOptions: buildOptions,
+                        runsOnAmazonLinux2: runtime.isAmazonLinux2
+                    )
                 case .staticLinuxSDK:
                     swiftBuildDirectory = architecture.swiftBuildStaticLinuxDirectory
-                    try await ctx.builder.buildStaticLinux(targetName: targetName, architecture: architecture, buildOptions: buildOptions)
+                    try await ctx.builder.buildStaticLinux(
+                        targetName: targetName, architecture: architecture, buildOptions: buildOptions)
                 }
 
                 switch packageType {
@@ -209,7 +214,7 @@ extension AWS.Function {
         case streaming = "RESPONSE_STREAM"
     }
 
-    public enum FunctionPackageType {
+    public enum FunctionPackageType: Sendable {
         case zip
         case image
     }
@@ -222,20 +227,30 @@ extension AWS.Function {
     public enum FunctionRuntime: Sendable {
         case al2023
 
-        @available(*, deprecated, message: "Amazon Linux 2 (provided.al2) reaches end of life on July 31, 2026. Migrate to .al2023.")
+        @available(
+            *, deprecated,
+            message: "Amazon Linux 2 (provided.al2) reaches end of life on July 31, 2026. Migrate to .al2023."
+        )
         case al2
 
         var runtimeIdentifier: String {
             switch self {
             case .al2023: return "provided.al2023"
-            case .al2:    return "provided.al2"
+            case .al2: return "provided.al2"
             }
         }
 
         var dockerBaseImage: String {
             switch self {
             case .al2023: return "public.ecr.aws/lambda/provided:al2023"
-            case .al2:    return "public.ecr.aws/lambda/provided:al2"
+            case .al2: return "public.ecr.aws/lambda/provided:al2"
+            }
+        }
+
+        var isAmazonLinux2: Bool {
+            switch self {
+            case .al2023: return false
+            case .al2: return true
             }
         }
     }
@@ -245,17 +260,17 @@ extension AWS.Function {
     // Regions that do not support Lambda function URLs.
     // Source: https://docs.aws.amazon.com/lambda/latest/dg/urls-configuration.html
     static let unsupportedFunctionURLRegions: Set<String> = [
-        "ap-south-2",     // Asia Pacific (Hyderabad)
-        "ap-southeast-4", // Asia Pacific (Melbourne)
-        "ap-southeast-5", // Asia Pacific (Malaysia)
-        "ap-southeast-6", // Asia Pacific (New Zealand)
-        "ap-southeast-7", // Asia Pacific (Thailand)
-        "ap-east-2",      // Asia Pacific (Taipei)
-        "ca-west-1",      // Canada West (Calgary)
-        "eu-south-2",     // Europe (Spain)
-        "eu-central-2",   // Europe (Zurich)
-        "il-central-1",   // Israel (Tel Aviv)
-        "me-central-1",   // Middle East (UAE)
+        "ap-south-2",  // Asia Pacific (Hyderabad)
+        "ap-southeast-4",  // Asia Pacific (Melbourne)
+        "ap-southeast-5",  // Asia Pacific (Malaysia)
+        "ap-southeast-6",  // Asia Pacific (New Zealand)
+        "ap-southeast-7",  // Asia Pacific (Thailand)
+        "ap-east-2",  // Asia Pacific (Taipei)
+        "ca-west-1",  // Canada West (Calgary)
+        "eu-south-2",  // Europe (Spain)
+        "eu-central-2",  // Europe (Zurich)
+        "il-central-1",  // Israel (Tel Aviv)
+        "me-central-1",  // Middle East (UAE)
     ]
 }
 
@@ -298,7 +313,7 @@ extension AWS.Function {
         arn: any Input<String>,
         principal: String
     ) -> Self {
-        _ = Resource(
+        _ = Resource.shared(
             name: tokenize(name, function.chosenName, "invoke-permission"),
             type: "aws:lambda:Permission",
             properties: [

@@ -13,9 +13,9 @@ extension Command {
         func invoke(with context: Context) async throws {
             let spinner = UI.spinner(label: "Deploying changes")
             do {
-                let prepared = try await prepare(with: context, buildTargets: true)
-                try await prepared.client.invoke(
-                    command: "up",
+                let prepared = try await prepare(with: context, for: .deploy)
+                _ = try await prepared.mutate(
+                    "up",
                     arguments: ["--skip-preview", "--yes"],
                     onEvent: { spinner.push($0.string()) }
                 )

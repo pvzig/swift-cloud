@@ -26,7 +26,7 @@ struct DataAndLookupTests {
         )
         let spannerInstance = GCP.Spanner.Instance(
             "global-data",
-            capacity: .autoscaling(.init(minimumProcessingUnits: 100, maximumProcessingUnits: 2_000)),
+            capacity: .autoscaling(.init(minimumProcessingUnits: 1_000, maximumProcessingUnits: 2_000)),
             context: context
         )
         let spanner = GCP.Spanner.Database(
@@ -40,7 +40,7 @@ struct DataAndLookupTests {
             image: "us-docker.pkg.dev/example/backend:latest",
             serviceAccount: identity,
             context: context
-        ).link([firestore, archive, spanner])
+        ).link([firestore, archive, spanner]).link(firestore)
 
         let firestoreProperties = try properties(
             type: "gcp:firestore:Database",
@@ -49,6 +49,8 @@ struct DataAndLookupTests {
         )
         #expect(firestoreProperties["name"] as? String == "production-documents")
         #expect(firestoreProperties["deleteProtectionState"] as? String == "DELETE_PROTECTION_ENABLED")
+        // The provider's ABANDON default would leave the database behind on removal.
+        #expect(firestoreProperties["deletionPolicy"] as? String == "DELETE")
         let index = try properties(type: "gcp:firestore:Index", in: context)
         let fields = try #require(index["fields"] as? [[String: Any]])
         #expect(fields.count == 2)
@@ -56,6 +58,9 @@ struct DataAndLookupTests {
 
         let instance = try properties(type: "gcp:spanner:Instance", in: context)
         #expect(instance["displayName"] as? String == "production-global-data")
+        // The managed autoscaler is unavailable in Standard edition.
+        #expect(instance["edition"] as? String == "ENTERPRISE")
+        #expect(instance["forceDestroy"] as? Bool == false)
         let autoscaling = try #require(instance["autoscalingConfig"] as? [String: Any])
         let limits = try #require(autoscaling["autoscalingLimits"] as? [String: Any])
         #expect(limits["maxProcessingUnits"] as? Int == 2_000)
@@ -63,11 +68,21 @@ struct DataAndLookupTests {
         #expect(database["deletionProtection"] as? Bool == true)
         #expect((database["ddls"] as? [String])?.count == 1)
 
-        let projectGrants = context.store.resources.filter {
-            $0.type == "gcp:projects:IAMMember"
-                && $0.chosenName.contains("roles-datastore-user")
+        let projectGrants = try context.store.resources
+            .filter { $0.type == "gcp:projects:IAMMember" }
+            .map { try properties(of: $0) }
+        #expect(projectGrants.count == 2)
+        let expressions = try projectGrants.map { grant in
+            #expect(grant["role"] as? String == "roles/datastore.user")
+            #expect(grant["member"] as? String == identity.member.description)
+            let condition = try #require(grant["condition"] as? [String: String])
+            return try #require(condition["expression"])
         }
-        #expect(projectGrants.count == 1)
+        #expect(
+            Set(expressions) == [
+                #"resource.name == "projects/example-project/databases/production-documents""#,
+                #"resource.name == "projects/example-project/databases/production-archive""#,
+            ])
         #expect(context.store.resources.contains { $0.type == "gcp:spanner:DatabaseIAMMember" })
         #expect(service.environment.values.keys.contains("FIRESTORE_DOCUMENTS_NAME"))
         #expect(service.environment.values.keys.contains("SPANNER_ACCOUNTS_NAME"))
@@ -93,6 +108,21 @@ struct DataAndLookupTests {
         )
         let defaultDatabase = try properties(type: "gcp:firestore:Database", in: defaultContext)
         #expect(defaultDatabase["name"] as? String == "(default)")
+    }
+
+    @Test("The default Firestore database uses its own provider project for authorization")
+    func firestoreGrantProject() throws {
+        let context = makeContext()
+        let account = GCP.ServiceAccount("reader", context: context)
+        let provider = GCP.Provider("secondary", projectID: "secondary-project", context: context)
+        let firestore = GCP.FirestoreDatabase(
+            "documents", databaseID: "(default)", options: .provider(provider), context: context
+        )
+        let grants = firestore.accessGrants(to: account)
+        let grant = try properties(of: #require(grants.first).resource)
+        #expect(grant["project"] as? String == "secondary-project")
+        let condition = try #require(grant["condition"] as? [String: String])
+        #expect(condition["expression"] == #"resource.name == "projects/secondary-project/databases/(default)""#)
     }
 
     @Test("Project, network, subnetwork, and DNS lookups emit Pulumi invokes")
@@ -166,6 +196,42 @@ struct DataAndLookupTests {
                 context: makeContext()
             )
         }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.Spanner.Instance(
+                "database",
+                edition: .standard,
+                capacity: .autoscaling(.init()),
+                context: makeContext()
+            )
+        }
+    }
+
+    @Test("Non-production Spanner instances can be removed after their first backup")
+    func spannerForceDestroy() throws {
+        let context = makeContext()
+        _ = GCP.Spanner.Instance("database", context: context)
+        let instance = try properties(type: "gcp:spanner:Instance", in: context)
+        #expect(instance["forceDestroy"] as? Bool == true)
+        #expect(instance["edition"] as? String == "STANDARD")
+    }
+
+    @Test("Firestore indexes keep their logical names when reordered")
+    func firestoreIndexNames() {
+        func names(_ indexes: [GCP.FirestoreDatabase.Index]) -> [String] {
+            let context = makeContext()
+            return GCP.FirestoreDatabase("documents", indexes: indexes, context: context)
+                .indexes.map(\.chosenName).sorted()
+        }
+        let byRoom = GCP.FirestoreDatabase.Index(
+            collection: "messages",
+            fields: [.ascending("roomID"), .descending("createdAt")]
+        )
+        let byAuthor = GCP.FirestoreDatabase.Index(
+            collection: "messages",
+            fields: [.ascending("authorID"), .descending("createdAt")]
+        )
+        #expect(names([byRoom, byAuthor]) == names([byAuthor, byRoom]))
+        #expect(Set(names([byRoom, byAuthor])).count == 2)
     }
 
     @Test("Explicit Spanner display names obey the API length range")

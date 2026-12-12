@@ -4,7 +4,20 @@ extension GCP {
     /// A Cloud Tasks queue for asynchronous, push-oriented work.
     public struct TaskQueue: GCPComponent {
         public let queue: Resource
-        public let ordersConsumerAfterAccessGrants: Bool
+        public let target: Target?
+
+        /// The physical queue name, `projects/<project>/locations/<region>/queues/<name>`
+        /// without the prefix.
+        ///
+        /// It refers only to the random name suffix, not the queue, so linked
+        /// workloads that the queue delivers to do not depend on the queue.
+        public let queueName: Output<String>
+
+        /// The queue's region.
+        public let location: Region
+
+        /// The fully qualified queue ID, built without referring to the queue.
+        public let queueID: Output<String>
 
         public var name: Output<String> {
             queue.name
@@ -21,7 +34,7 @@ extension GCP {
             rateLimits: RateLimits = .init(),
             retry: Retry = .init(),
             target: Target? = nil,
-            loggingSampleRatio: Double = 1,
+            loggingSampleRatio: Double = 0,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
@@ -32,20 +45,28 @@ extension GCP {
             rateLimits.validate()
             retry.validate()
             target?.grantInvocation()
-            switch target {
-            case nil:
-                ordersConsumerAfterAccessGrants = true
-            case .some:
-                ordersConsumerAfterAccessGrants = false
-            }
+            self.target = target
+            let projectID = GCP.projectID(options: options, context: context)
+            let region = GCP.resolvedRegion(location, options: options, context: context)
+            self.location = region
+            // Cloud Tasks reserves a deleted queue's name for about three days, so
+            // removing and redeploying a stage needs a fresh name. The suffix is
+            // also regenerated on a region change, which replaces the queue.
+            queueName = GCP.uniqueName(
+                tokenize(context.gcpStage, name, maxLength: 93),
+                resourceName: "\(name)-queue",
+                keepers: ["location": region.rawValue],
+                context: context
+            )
+            queueID = "projects/\(projectID)/locations/\(region.rawValue)/queues/\(queueName)"
 
             queue = Resource(
                 name: name,
                 type: "gcp:cloudtasks:Queue",
                 properties: [
-                    "project": context.gcpProjectID,
-                    "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
-                    "name": tokenize(context.gcpStage, name, maxLength: 100),
+                    "project": projectID,
+                    "location": region.rawValue,
+                    "name": queueName,
                     "desiredState": state.rawValue,
                     "rateLimits": rateLimits.properties,
                     "retryConfig": retry.properties,
@@ -189,37 +210,43 @@ extension GCP.TaskQueue {
             name: "\(queue.chosenName)-enqueuer-\(serviceAccount.resource.chosenName)",
             type: "gcp:cloudtasks:QueueIamMember",
             properties: [
-                "project": queue.context.gcpProjectID,
+                "project": queue.gcpProjectID,
                 "location": queue.output.keyPath("location"),
                 "name": name,
                 "role": GCP.IAMRole.cloudTasksEnqueuer.rawValue,
                 "member": serviceAccount.member,
             ],
-            options: queue.options,
+            options: GCP.derivedOptions(queue.options),
             context: queue.context
         )
     }
 }
 
 extension GCP.TaskQueue: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.cloudTasksEnqueuer.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "queue",
             name: queue.chosenName,
             properties: [
-                "name": name,
-                "id": id,
-                "location": queue.output.keyPath("location"),
+                "name": queueName,
+                "id": queueID,
+                "project": queue.gcpProjectID,
+                "location": location.rawValue,
             ]
         )
+    }
+
+    public func ordersConsumerAfterAccessGrants(_ consumer: Resource) -> Bool {
+        // A queue that delivers to the consumer depends on it, so the consumer
+        // cannot also wait for the queue's grants.
+        switch target {
+        case nil:
+            true
+        case .cloudRun(let service, _):
+            service.service.output.description != consumer.output.description
+        case .oidc(_, let audience):
+            !GCP.references(audience, consumer)
+        }
     }
 
     public func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider] {

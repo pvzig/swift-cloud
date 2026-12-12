@@ -32,10 +32,13 @@ struct GatewayAndEventingTests {
         let encodedOpenAPI = try #require(document["contents"] as? [String: Any])
         #expect(encodedOpenAPI["fn::toBase64"] as? String == "openapi: 3.0.0")
 
-        let tokenCreator = try properties(type: "gcp:serviceaccount:IAMMember", in: context)
-        #expect(tokenCreator["role"] as? String == "roles/iam.serviceAccountTokenCreator")
         #expect(context.store.resources.contains { $0.type == "gcp:cloudrunv2:ServiceIamMember" })
-        #expect(context.store.resources.contains { $0.type == "gcp:projects:ServiceIdentity" })
+        // API Gateway has no primary service agent, so no ServiceIdentity or
+        // token-creator grant whose member would be null.
+        #expect(context.store.resources.contains { $0.type == "gcp:projects:ServiceIdentity" } == false)
+        #expect(context.store.resources.contains { $0.type == "gcp:serviceaccount:IAMMember" } == false)
+        let gatewayProperties = try properties(type: "gcp:apigateway:Gateway", in: context)
+        #expect(gatewayProperties["gatewayId"] as? String == "testing-public-api")
     }
 
     @Test("API Gateway encodes gRPC descriptors and managed service configuration")
@@ -134,9 +137,9 @@ struct GatewayAndEventingTests {
         let token = try #require(target["oidcToken"] as? [String: Any])
         #expect(token["audience"] as? String == "${testing-worker.uri}")
         let taskRetry = try #require(queue["retryConfig"] as? [String: Any])
-        #expect(taskRetry["maxRetryDuration"] as? String == "0.5s")
-        #expect(taskRetry["minBackoff"] as? String == "0.25s")
-        #expect(taskRetry["maxBackoff"] as? String == "0.75s")
+        #expect(taskRetry["maxRetryDuration"] as? String == "0.500s")
+        #expect(taskRetry["minBackoff"] as? String == "0.250s")
+        #expect(taskRetry["maxBackoff"] as? String == "0.750s")
 
         #expect(context.store.resources.filter { $0.type == "gcp:cloudrunv2:ServiceIamMember" }.count == 2)
         #expect(context.store.resources.contains { $0.type == "gcp:cloudtasks:QueueIamMember" })
@@ -176,7 +179,7 @@ struct GatewayAndEventingTests {
         }
     }
 
-    @Test("Gateways share one API Gateway service agent and use provider-generated config IDs")
+    @Test("Gateways need no service agent grants and use provider-generated config IDs")
     func sharedGatewayIdentity() throws {
         let context = makeContext()
         let backendIdentity = GCP.ServiceAccount("gateway-identity", context: context)
@@ -193,18 +196,11 @@ struct GatewayAndEventingTests {
             context: context
         )
 
-        // A service agent is project scoped, so both gateways name the same owner.
-        let identities = context.store.resources.filter {
-            $0.type == "gcp:projects:ServiceIdentity"
-        }
-        #expect(identities.count == 1)
-        #expect(admin.serviceIdentity.resource.chosenName == identities.first?.chosenName)
-
-        // Sharing one backend identity must not duplicate the token creator grant.
-        let tokenGrants = context.store.resources.filter {
-            $0.type == "gcp:serviceaccount:IAMMember"
-        }
-        #expect(tokenGrants.count == 1)
+        // API Gateway has no primary service agent, so a ServiceIdentity would have
+        // no member; its own agent role already covers minting backend tokens.
+        #expect(context.store.resources.contains { $0.type == "gcp:projects:ServiceIdentity" } == false)
+        #expect(context.store.resources.contains { $0.type == "gcp:serviceaccount:IAMMember" } == false)
+        #expect(admin.configuration.dependsOn?.count == 1)
 
         let prefixes = try context.store.resources
             .filter { $0.type == "gcp:apigateway:ApiConfig" }
@@ -307,15 +303,18 @@ struct GatewayAndEventingTests {
         #expect(grants.count == 1)
         let storagePublishers = context.store.resources.filter {
             $0.type == "gcp:projects:IAMMember"
-                && $0.chosenName.contains("storage-googleapis-com-service-identity-pubsub-publisher")
+                && $0.chosenName == "storage-service-agent-roles-pubsub-publisher-project-role"
         }
         #expect(storagePublishers.count == 1)
-        #expect(
-            context.store.resources.filter {
-                $0.type == "gcp:projects:ServiceIdentity"
-                    && $0.chosenName == "storage-googleapis-com-service-identity"
-            }.count == 1
-        )
+        // Cloud Storage has no primary ServiceIdentity; its agent comes from the
+        // storage API so the grant's member is never null.
+        #expect(context.store.resources.contains { $0.type == "gcp:projects:ServiceIdentity" } == false)
+        let publisher = try properties(of: try #require(storagePublishers.first))
+        #expect(publisher["member"] as? String == "${testing-example-project-storage-service-agent.member}")
+        let definitions = try variableDefinitions(in: context)
+        let lookup = try #require(definitions["testing-example-project-storage-service-agent"] as? [String: Any])
+        let invoke = try #require(lookup["fn::invoke"] as? [String: Any])
+        #expect(invoke["function"] as? String == "gcp:storage:getProjectServiceAccount")
     }
 
     @Test("OpenAPI backend outputs remain visible to Pulumi before base64 encoding")

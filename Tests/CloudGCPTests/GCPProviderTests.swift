@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import CloudCore
@@ -14,8 +15,8 @@ struct GCPProviderTests {
         #expect(provider.plugin.version == "9.33.0")
         #expect(provider.configuration["project"] == "example-project")
         #expect(provider.configuration["region"] == "us-east1")
-        #expect(provider.dependencies.map(\.name) == ["docker-build"])
-        #expect(provider.dependencies.map(\.version) == ["0.0.22"])
+        #expect(provider.dependencies.map(\.name) == ["docker-build", "random", "str"])
+        #expect(provider.dependencies.map(\.version) == ["0.0.22", "4.18.4", "1.0.0"])
         #expect(project.home is GCP.Home)
     }
 
@@ -33,17 +34,6 @@ struct GCPProviderTests {
         #expect(api["service"] as? String == "run.googleapis.com")
         #expect(api["disableOnDestroy"] as? Bool == false)
         #expect(context.store.resources.filter { $0.type == "gcp:projects:Service" }.count == 1)
-    }
-
-    @Test("Project services cannot disable a project-wide API on stack destroy")
-    func projectServiceDestroyPolicy() async {
-        await #expect(processExitsWith: .failure) {
-            _ = GCP.ProjectService(
-                .storage,
-                disableOnDestroy: true,
-                context: makeContext()
-            )
-        }
     }
 
     @Test("An explicit GCP provider controls project and default region")
@@ -103,33 +93,56 @@ struct GCPProviderTests {
         #expect(firewall["project"] as? String == "secondary-project")
     }
 
-    @Test("Reused service identities retain later resource options")
+    @Test("Shared service agents take neither protection nor ordering from a consumer")
     func sharedServiceIdentityOptions() throws {
         let context = makeContext()
-        let api = GCP.ProjectService(.apiGateway, context: context)
+        let api = GCP.ProjectService(.pubSub, context: context)
         let provider = GCP.Provider(
             "same-project",
             projectID: "example-project",
             context: context
         )
-        _ = GCP.ServiceIdentity.shared(.apiGateway, context: context)
+        _ = GCP.ServiceIdentity.shared(.pubSub, context: context)
         let identity = GCP.ServiceIdentity.shared(
-            .apiGateway,
+            .pubSub,
             options: .provider(provider).protect().dependsOn([api]),
             context: context
         )
 
-        let options = try #require(
-            identity.resource.pulumiProjectResources().values.first?.options
-        )
-        #expect(options.protect == true)
-        #expect(options.provider?.description == "${testing-same-project}")
-        #expect(options.dependsOn?.map(\.description) == ["${testing-apigateway-googleapis-com-api}"])
+        // The agent is shared, so one consumer's protection or ordering edges
+        // would leak onto every other consumer, and an edge to a grant that
+        // references the agent forms a cycle.
+        let options = identity.resource.pulumiProjectResources().values.first?.options
+        #expect(options?.protect == nil)
+        #expect(options?.dependsOn == nil)
         #expect(
             context.store.resources.filter {
                 $0.type == "gcp:projects:ServiceIdentity"
             }.count == 1
         )
+    }
+
+    @Test("Regional providers for one project share project-scoped resources")
+    func regionalProvidersShareProjectResources() throws {
+        let context = makeContext()
+        let us = GCP.Provider("us", projectID: "data-project", region: .usEast1, context: context)
+        let eu = GCP.Provider("eu", projectID: "data-project", region: .europeWest1, context: context)
+        let topic = GCP.Topic("dead-letters", context: context)
+
+        for provider in [us, eu] {
+            _ = GCP.ProjectService(.pubSub, options: .provider(provider), context: context)
+            _ = GCP.Subscription(
+                "events-\(provider.resource.chosenName)",
+                topic: topic,
+                deadLetterPolicy: .init(topic: topic),
+                options: .provider(provider),
+                context: context
+            )
+        }
+
+        #expect(context.store.resources.filter { $0.type == "gcp:projects:Service" }.count == 1)
+        #expect(context.store.resources.filter { $0.type == "gcp:projects:ServiceIdentity" }.count == 1)
+        _ = try JSONEncoder().encode(context.store.resources.map { $0.pulumiProjectResources() })
     }
 
     @Test("Project-scoped resources are distinct across explicit provider projects")
@@ -161,7 +174,10 @@ struct GCPProviderTests {
         // number. Google Cloud requires names to match [a-z]([-a-z0-9]*[a-z0-9])?.
         let context = makeContext(stage: "123-fix-login")
         #expect(context.stage == "123-fix-login")
-        #expect(context.gcpStage == "s-123-fix-login")
+        #expect(context.gcpStage.hasPrefix("s-123-fix-login-"))
+        // The digest keeps the prefixed stage distinct from a branch that is
+        // literally named s-123-fix-login.
+        #expect(makeContext(stage: "s-123-fix-login").gcpStage == "s-123-fix-login")
 
         _ = GCP.ServiceAccount("backend", context: context)
         _ = GCP.CloudRunService(
@@ -187,5 +203,20 @@ struct GCPProviderTests {
     @Test("Letter-led stages are left untouched")
     func letterStageNaming() {
         #expect(makeContext(stage: "production").gcpStage == "production")
+    }
+
+    @Test("Stages beginning with goog are prefixed and buckets never contain google")
+    func googleReservedNames() throws {
+        let context = makeContext(stage: "google-sso")
+        #expect(context.gcpStage.hasPrefix("s-google-sso-"))
+
+        _ = GCP.Topic("events", context: context)
+        _ = GCP.Bucket("assets", context: context)
+        let topic = try properties(type: "gcp:pubsub:Topic", in: context)
+        let bucket = try properties(type: "gcp:storage:Bucket", in: context)
+        #expect((topic["name"] as? String)?.hasPrefix("goog") == false)
+        let bucketName = try #require(bucket["name"] as? String)
+        #expect(bucketName.contains("google") == false)
+        #expect(bucketName.hasPrefix("example-project-s-ggl-sso-"))
     }
 }

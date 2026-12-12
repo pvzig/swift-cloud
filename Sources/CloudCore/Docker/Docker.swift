@@ -5,9 +5,35 @@ extension Docker {
 }
 
 extension Docker.Dockerfile {
-    public static func write(_ contents: String, to path: String) throws {
+    /// Writes a Dockerfile and its Dockerfile-specific ignore file.
+    ///
+    /// BuildKit prefers `<Dockerfile>.dockerignore` over the build context's
+    /// root `.dockerignore`, which commonly excludes `.build`. The default empty
+    /// ignore file therefore keeps the prebuilt binary in the context.
+    public static func write(_ contents: String, to path: String, ignore: String = "\n") throws {
         try Files.createFile(atPath: path, contents: contents)
-        try Files.createFile(atPath: "\(path).dockerignore", contents: "\n")
+        try Files.createFile(atPath: "\(path).dockerignore", contents: ignore)
+    }
+
+    /// An ignore file that sends only what a Swift Cloud Dockerfile copies:
+    /// the target binary, its resource bundles, and the optional asset folders.
+    ///
+    /// Keeping the context this small means unrelated changes, such as the
+    /// Pulumi state under `.cloud`, do not change the build context.
+    public static func ignoreAllExceptBuildProducts(
+        targetName: String,
+        swiftBuildDirectory: String
+    ) -> String {
+        let release = ".build/\(swiftBuildDirectory)/release"
+        return [
+            "*",
+            "!\(release)/\(targetName)",
+            "!\(release)/*.resources",
+            "!Content",
+            "!Public",
+            "!Resources",
+            "!Output",
+        ].joined(separator: "\n") + "\n"
     }
 
     public static func filePath(_ name: String) -> String {
@@ -107,9 +133,11 @@ extension Docker.Dockerfile {
         targetName: String,
         architecture: Architecture = .current,
         port: Int,
-        arguments: [String]
+        arguments: [String],
+        swiftBuildDirectory: String? = nil
     ) -> String {
         let commandArguments = formatCommandArguments(arguments)
+        let swiftBuildDirectory = swiftBuildDirectory ?? architecture.swiftBuildLinuxDirectory
 
         return """
         FROM ubuntu:noble
@@ -125,8 +153,8 @@ extension Docker.Dockerfile {
 
         WORKDIR /app/
 
-        COPY ./.build/\(architecture.swiftBuildLinuxDirectory)/release/\(targetName) .
-        COPY ./.build/\(architecture.swiftBuildLinuxDirectory)/release/*.resources .
+        COPY ./.build/\(swiftBuildDirectory)/release/\(targetName) .
+        COPY ./.build/\(swiftBuildDirectory)/release/*.resources .
 
         # Copy directories if they exist
         COPY ./Content* /app/Content

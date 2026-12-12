@@ -48,7 +48,7 @@ struct PubSubTests {
             in: context,
             chosenName: "events"
         )
-        #expect(topicProperties["messageRetentionDuration"] as? String == "600.5s")
+        #expect(topicProperties["messageRetentionDuration"] as? String == "600.500s")
 
         let subscriptionProperties = try properties(type: "gcp:pubsub:Subscription", in: context)
         let push = try #require(subscriptionProperties["pushConfig"] as? [String: Any])
@@ -59,9 +59,9 @@ struct PubSubTests {
         #expect(token["audience"] as? String == "${testing-gateway.uri}")
 
         let retry = try #require(subscriptionProperties["retryPolicy"] as? [String: Any])
-        #expect(retry["minimumBackoff"] as? String == "0.5s")
+        #expect(retry["minimumBackoff"] as? String == "0.500s")
         #expect(retry["maximumBackoff"] as? String == "600s")
-        #expect(subscriptionProperties["messageRetentionDuration"] as? String == "600.5s")
+        #expect(subscriptionProperties["messageRetentionDuration"] as? String == "600.500s")
         let expiration = try #require(subscriptionProperties["expirationPolicy"] as? [String: Any])
         #expect(expiration["ttl"] as? String == "")
 
@@ -88,7 +88,7 @@ struct PubSubTests {
 
         let subscription = try properties(type: "gcp:pubsub:Subscription", in: context)
         let expiration = try #require(subscription["expirationPolicy"] as? [String: Any])
-        #expect(expiration["ttl"] as? String == "86400.5s")
+        #expect(expiration["ttl"] as? String == "86400.500s")
     }
 
     @Test("Subscription retry backoff rejects values above the provider ceiling")
@@ -104,8 +104,8 @@ struct PubSubTests {
     func repeatedServiceAccountGrants() throws {
         let context = makeContext()
         let pushAccount = GCP.ServiceAccount("push", context: context)
-        let pubSubIdentity = GCP.ServiceIdentity("pubsub-agent", service: .pubSub, context: context)
-        let eventarcIdentity = GCP.ServiceIdentity("eventarc-agent", service: .eventarc, context: context)
+        let pubSubIdentity = GCP.ServiceIdentity.shared(.pubSub, context: context)
+        let eventarcIdentity = GCP.ServiceIdentity.shared(.eventarc, context: context)
 
         pushAccount.grantServiceAccountRole(.serviceAccountTokenCreator, to: pubSubIdentity.member)
         pushAccount.grantServiceAccountRole(.serviceAccountTokenCreator, to: eventarcIdentity.member)

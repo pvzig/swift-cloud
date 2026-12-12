@@ -1,11 +1,12 @@
 import Foundation
+import Synchronization
 
 public protocol EnvironmentProvider {
     var environment: Environment { get }
 }
 
-public final class Environment: Encodable, @unchecked Sendable {
-    public enum EncodingShape: String, Codable {
+public final class Environment: Encodable, Sendable {
+    public enum EncodingShape: String, Codable, Sendable {
         case keyValue
         case nameValueList
         case keyValueList
@@ -21,15 +22,9 @@ public final class Environment: Encodable, @unchecked Sendable {
         let value: String
     }
 
-    private let queue = DispatchQueue(label: "com.swift.cloud.environment")
-
     private let shape: EncodingShape
 
-    private var _store: [String: any Input<String>]
-    private var store: [String: any Input<String>] {
-        get { queue.sync { _store } }
-        set { queue.sync { _store = newValue } }
-    }
+    private let store = Mutex([String: any Input<String>]())
 
     /// A point-in-time view of the normalized environment values.
     ///
@@ -37,7 +32,7 @@ public final class Environment: Encodable, @unchecked Sendable {
     /// read this at encoding time so links added after initialization are
     /// included in the generated deployment definition.
     public var values: [String: any Input<String>] {
-        store
+        store.withLock { $0 }
     }
 
     public init(
@@ -45,7 +40,6 @@ public final class Environment: Encodable, @unchecked Sendable {
         shape: EncodingShape,
         context: Context = .current
     ) {
-        self._store = [:]
         self.shape = shape
         context.store.track(self)
         if let initial {
@@ -55,26 +49,30 @@ public final class Environment: Encodable, @unchecked Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
+        let values = self.values
         switch shape {
         case .keyValue:
-            try container.encode(store.reduce(into: [:]) { $0[$1.key] = "\($1.value)" })
+            try container.encode(values.reduce(into: [:]) { $0[$1.key] = "\($1.value)" })
         case .keyValueList:
-            let pairs = store.map { KeyValuePair(key: $0.key, value: "\($0.value)") }
+            let pairs = values.map { KeyValuePair(key: $0.key, value: "\($0.value)") }
             try container.encode(pairs)
         case .nameValueList:
-            let pairs = store.map { NameValuePair(name: $0.key, value: "\($0.value)") }
+            let pairs = values.map { NameValuePair(name: $0.key, value: "\($0.value)") }
             try container.encode(pairs)
         }
     }
 
     public subscript(key: String) -> (any Input<String>)? {
-        get { store[Self.key(from: key)] }
-        set { store[Self.key(from: key)] = newValue }
+        get { store.withLock { $0[Self.key(from: key)] } }
+        set { store.withLock { $0[Self.key(from: key)] = newValue } }
     }
 
     public func merge(_ other: [String: any Input<String>]) {
-        for (key, value) in other {
-            store[Self.key(from: key)] = value
+        // Distinct keys can normalize to one name. Iterate in key order so the
+        // winner is the same on every run instead of following hash order.
+        let entries = other.sorted { $0.key < $1.key }
+        store.withLock { values in
+            for (key, value) in entries { values[Self.key(from: key)] = value }
         }
     }
 }

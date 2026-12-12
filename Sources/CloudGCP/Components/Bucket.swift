@@ -18,30 +18,25 @@ extension GCP {
             storageClass: StorageClass = .standard,
             versioningEnabled: Bool = false,
             publicReadAccess: Bool = false,
-            forceDestroy: Bool = false,
+            forceDestroy: Bool? = nil,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            let projectID =
-                (options?.provider as? GCP.Provider)?.projectID
-                ?? context.gcpProjectID
+            let projectID = GCP.projectID(options: options, context: context)
             bucket = Resource(
                 name: name,
                 type: "gcp:storage:Bucket",
                 properties: [
                     "project": projectID,
-                    "name": tokenize(
-                        projectID,
-                        context.gcpStage,
-                        name,
-                        maxLength: 63
-                    ),
+                    "name": GCP.bucketName(projectID, context.gcpStage, name),
                     "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
                     "storageClass": storageClass.rawValue,
                     "uniformBucketLevelAccess": true,
                     "publicAccessPrevention": publicReadAccess ? "inherited" : "enforced",
                     "versioning": ["enabled": versioningEnabled],
-                    "forceDestroy": forceDestroy,
+                    // Outside production, removing a stage deletes its objects too,
+                    // matching AWS buckets; production buckets must be emptied first.
+                    "forceDestroy": forceDestroy ?? !context.isProduction,
                 ],
                 options: options,
                 context: context
@@ -56,7 +51,7 @@ extension GCP {
                         "role": GCP.IAMRole.storageObjectViewer.rawValue,
                         "member": "allUsers",
                     ],
-                    options: options,
+                    options: GCP.derivedOptions(options),
                     context: context
                 )
             }
@@ -87,21 +82,13 @@ extension GCP.Bucket {
                 "role": GCP.IAMRole.storageObjectUser.rawValue,
                 "member": serviceAccount.member,
             ],
-            options: bucket.options,
+            options: GCP.derivedOptions(bucket.options),
             context: bucket.context
         )
     }
 }
 
 extension GCP.Bucket: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.storageObjectUser.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [bucket.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "bucket",

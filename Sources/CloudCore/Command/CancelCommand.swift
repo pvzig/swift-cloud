@@ -1,5 +1,4 @@
 import ArgumentParser
-import Foundation
 
 extension Command {
     struct CancelCommand: RunCommand {
@@ -12,15 +11,13 @@ extension Command {
 
         func invoke(with context: Context) async throws {
             let spinner = UI.spinner(label: "Cancelling changes")
-            do {
-                let prepared = try await prepare(with: context)
-                let output = try await prepared.client.invoke(command: "cancel")
-                spinner.stop()
-                UI.writeBlock(output)
-            } catch {
-                spinner.stop()
-                throw error
-            }
+            defer { spinner.stop() }
+
+            // Cancellation must reach the active local backend while the deploying
+            // process owns the checkout and its latest checkpoint.
+            let client = Pulumi.Client(context: context.name, stage: context.stage)
+            let output = try await client.cancel(stage: context.stage)
+            UI.writeBlock(output)
         }
     }
 }

@@ -17,7 +17,7 @@ extension GCP {
             sourceTags: [String] = [],
             targetTags: [String] = [],
             priority: Int = 1_000,
-            logging: Logging = .includeAllMetadata,
+            logging: Logging = .disabled,
             disabled: Bool = false,
             options: Resource.Options? = nil,
             context: Context = .current
@@ -34,7 +34,7 @@ extension GCP {
             action.validate()
 
             var properties: [String: AnyEncodable] = [
-                "project": AnyEncodable(context.gcpProjectID),
+                "project": AnyEncodable(GCP.projectID(options: options, context: context)),
                 "name": AnyEncodable(tokenize(context.gcpStage, name, maxLength: 63)),
                 "network": AnyEncodable(vpc.network.id),
                 "direction": AnyEncodable(direction.rawValue),

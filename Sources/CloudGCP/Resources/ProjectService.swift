@@ -9,21 +9,18 @@ extension GCP {
     public struct ProjectService: GCPResourceProvider {
         public let resource: Resource
 
+        /// Removing the stack leaves the API enabled, because other stacks and
+        /// resources in the project may depend on it.
         public init(
             _ api: API,
-            disableOnDestroy: Bool = false,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            precondition(
-                disableOnDestroy == false,
-                "Swift Cloud preserves project-wide APIs when a stack is destroyed"
-            )
             resource = GCP.sharedResource(
                 name: "\(tokenize(api.rawValue))-api",
                 type: "gcp:projects:Service",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "service": api.rawValue,
                     "disableOnDestroy": false,
                 ],

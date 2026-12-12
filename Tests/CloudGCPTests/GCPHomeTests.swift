@@ -1,4 +1,6 @@
 import Foundation
+import GoogleCloudStorage
+import GoogleGax
 import Testing
 
 @testable import CloudCore
@@ -10,59 +12,17 @@ struct GCPHomeTests {
         let value: String
     }
 
-    actor CommandRecorder {
-        private(set) var commands: [[String]] = []
-        private var bucketExists = false
-        private var objects: [String: Data] = [:]
-        private let createConflict: Bool
-        private let downloadFailure: String?
+    private let bucket = "swift-cloud-assets-example-project"
+    private let passphrasePath = "test/testing/passphrase.json"
 
-        init(createConflict: Bool = false, downloadFailure: String? = nil) {
-            self.createConflict = createConflict
-            self.downloadFailure = downloadFailure
-        }
-
-        func run(_ arguments: [String]) async throws -> (stdout: String, stderr: String) {
-            commands.append(arguments)
-
-            if arguments.contains("describe"), bucketExists == false {
-                throw ShellError.terminated(errorCode: 1, stderr: "404 bucket not found")
-            }
-            if arguments.contains("create") {
-                bucketExists = true
-                if createConflict {
-                    throw ShellError.terminated(errorCode: 1, stderr: "HTTP 409 already exists")
-                }
-            }
-            if arguments.contains("cp") {
-                let source = arguments[arguments.count - 2]
-                let destination = arguments[arguments.count - 1]
-                if source.hasPrefix("gs://") {
-                    if let downloadFailure {
-                        throw ShellError.terminated(errorCode: 1, stderr: downloadFailure)
-                    }
-                    guard let data = objects[source] else {
-                        throw ShellError.terminated(
-                            errorCode: 1,
-                            stderr:
-                                "ERROR: (gcloud.storage.cp) The following URLs matched no objects or files:\n\(source)"
-                        )
-                    }
-                    try data.write(to: URL(filePath: destination))
-                } else {
-                    objects[destination] = try Data(contentsOf: URL(filePath: source))
-                }
-            }
-            return ("", "")
-        }
+    private func home(_ recorder: HomeStorageRecorder) -> GCP.Home {
+        GCP.Home(projectID: "example-project", location: .usEast1, storageClient: recorder, controlClient: recorder)
     }
 
-    @Test("Home creates its bucket and round-trips JSON through injected gcloud commands")
+    @Test("Home creates a private project bucket and round-trips existing JSON paths")
     func roundTrip() async throws {
-        let recorder = CommandRecorder()
-        let home = GCP.Home(projectID: "example-project", location: .usEast1) { arguments in
-            try await recorder.run(arguments)
-        }
+        let recorder = HomeStorageRecorder()
+        let home = home(recorder)
         let context = makeContext()
         let expected = Item(value: "persisted")
 
@@ -71,90 +31,212 @@ struct GCPHomeTests {
         let actual: Item = try await home.getItem(fileName: "fixture", with: context)
 
         #expect(actual == expected)
-        let commands = await recorder.commands
-        #expect(commands.contains { $0.contains("create") })
-        #expect(commands.filter { $0.contains("cp") }.count == 2)
+        let request = try #require(recorder.creates.first)
+        #expect(request.parent == "projects/_")
+        #expect(request.bucketId == bucket)
+        #expect(request.bucket?.project == "projects/example-project")
+        #expect(request.bucket?.location == "us-east1")
+        #expect(request.bucket?.iamConfig?.uniformBucketLevelAccess?.enabled == true)
+        #expect(request.bucket?.iamConfig?.publicAccessPrevention == "enforced")
+        let write = try #require(recorder.writes.first)
+        #expect(write.bucket == bucket)
+        #expect(write.object == "test/testing/fixture.json")
+        #expect(write.options.preconditions?.ifGenerationMatch == nil)
+        #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
     }
 
-    @Test("Home retries describe after losing a concurrent bucket-create race")
+    @Test("Ownership checks exhaust pagination and reject prefix-only matches")
+    func paginatedOwnership() async throws {
+        let recorder = HomeStorageRecorder(bucketOwned: true, paginate: true)
+        try await home(recorder).bootstrap(with: makeContext())
+        #expect(recorder.lists.map(\.pageToken) == ["", "next"])
+        #expect(recorder.lists.allSatisfy { $0.parent == "projects/example-project" && $0.prefix == bucket })
+        #expect(recorder.creates.isEmpty)
+    }
+
+    @Test("Home checks project ownership after losing a concurrent bucket-create race")
     func concurrentBootstrap() async throws {
-        let recorder = CommandRecorder(createConflict: true)
-        let home = GCP.Home(projectID: "example-project", location: .usEast1) { arguments in
-            try await recorder.run(arguments)
-        }
-
-        try await home.bootstrap(with: makeContext())
-
-        let commands = await recorder.commands
-        #expect(commands.filter { $0.contains("describe") }.count == 2)
-        #expect(commands.filter { $0.contains("create") }.count == 1)
+        let recorder = HomeStorageRecorder(createConflict: true)
+        try await home(recorder).bootstrap(with: makeContext())
+        #expect(recorder.lists.count == 2)
+        #expect(recorder.creates.count == 1)
+        #expect(recorder.lists.allSatisfy { $0.parent == "projects/example-project" })
     }
 
-    @Test("A missing passphrase is created once and then reused")
-    func missingPassphrase() async throws {
-        let recorder = CommandRecorder()
-        let home = GCP.Home(projectID: "example-project", location: .usCentral1) { arguments in
-            try await recorder.run(arguments)
+    @Test("Home refuses a bucket name owned by another project")
+    func squattedBucket() async {
+        let recorder = HomeStorageRecorder(squatted: true)
+        do {
+            try await home(recorder).bootstrap(with: makeContext())
+            Issue.record("Expected ownership failure")
+        } catch GCP.Home.Error.homeBucketUnavailable(let name, let project, _) {
+            #expect(name == bucket)
+            #expect(project == "example-project")
+        } catch {
+            Issue.record("Unexpected error: \(error)")
         }
-        let context = makeContext()
+        #expect(recorder.reads.isEmpty)
+        #expect(recorder.writes.isEmpty)
+    }
 
+    @Test("A missing passphrase is created once with a generation-zero precondition")
+    func missingPassphrase() async throws {
+        let recorder = HomeStorageRecorder()
+        let home = home(recorder)
+        let context = makeContext()
         let first = try await home.passphrase(with: context)
         let second = try await home.passphrase(with: context)
-
         #expect(first == second)
-        let commands = await recorder.commands
-        #expect(commands.filter { $0.contains("cp") }.count == 3)
+        #expect(recorder.writes.count == 1)
+        let write = try #require(recorder.writes.first)
+        #expect(write.object == passphrasePath)
+        #expect(write.options.preconditions?.ifGenerationMatch == 0)
+        #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
+    }
+
+    @Test("A concurrently created passphrase is read back and never overwritten")
+    func racingPassphrase() async throws {
+        let existing = try JSONEncoder().encode(["password": "existing"])
+        let recorder = HomeStorageRecorder(racingObject: existing)
+        let passphrase = try await home(recorder).passphrase(with: makeContext())
+        #expect(passphrase == "existing")
+        #expect(recorder.object(passphrasePath) == existing)
+        #expect(recorder.reads.count == 2)
+    }
+
+    @Test("A failed passphrase write reports the write failure, not a missing item")
+    func passphraseWriteFailure() async {
+        let denied = WriteObjectError.requestError(.service(.init(code: .permissionDenied, message: "Forbidden")))
+        let recorder = HomeStorageRecorder(writeError: denied)
+        await #expect(throws: WriteObjectError.self) {
+            _ = try await home(recorder).passphrase(with: makeContext())
+        }
+        #expect(recorder.object(passphrasePath) == nil)
     }
 
     @Test("A fresh home can start without an existing stack snapshot")
     func missingState() async throws {
-        let recorder = CommandRecorder()
-        let home = GCP.Home(projectID: "example-project", location: .usCentral1) { arguments in
-            try await recorder.run(arguments)
-        }
+        let recorder = HomeStorageRecorder()
+        let home = home(recorder)
         let context = makeContext()
-
         try await home.bootstrap(with: context)
         try await home.pullState(context: context)
         _ = try await home.passphrase(with: context)
-
-        let commands = await recorder.commands
-        let transfers = commands.filter { $0.contains("cp") }
-        #expect(transfers.count == 3)
-        #expect(transfers.filter { $0[$0.count - 2].hasPrefix("gs://") }.count == 2)
+        #expect(recorder.writes.count == 1)
+        #expect(recorder.writes.first?.object == passphrasePath)
     }
 
-    @Test(
-        "Failed home reads never replace state or passphrases",
-        arguments: ["HTTP 403 permission denied", "HTTP 500 internal server error", "Connection reset by peer"]
-    )
-    func passphraseFailureIsFailClosed(diagnostic: String) async {
-        let recorder = CommandRecorder(downloadFailure: diagnostic)
-        let home = GCP.Home(projectID: "example-project", location: .usCentral1) { arguments in
-            try await recorder.run(arguments)
+    @Test("Only structured initial not-found means an item is absent")
+    func notFoundClassification() async throws {
+        let recorder = HomeStorageRecorder()
+        let home = home(recorder)
+        do {
+            let _: Item = try await home.getItem(fileName: "missing", with: makeContext())
+            Issue.record("Expected a missing item")
+        } catch {
+            #expect(home.isItemNotFoundError(error))
         }
+        #expect(!home.isItemNotFoundError(RequestError.service(.init(code: .notFound, message: "Not a home read"))))
+        #expect(!home.isItemNotFoundError(ReadObjectError.requestError(.http(.init(httpStatusCode: 404)))))
+    }
 
+    @Test("Authentication, transport and proxy failures cannot initialize state", arguments: 0..<4)
+    func initialFailureIsFailClosed(scenario: Int) async {
+        let failure: any Error =
+            switch scenario {
+            case 0: ReadObjectError.requestError(.service(.init(code: .permissionDenied, message: "Forbidden")))
+            case 1: ReadObjectError.requestError(.io(URLError(.networkConnectionLost)))
+            case 2: ReadObjectError.requestError(.http(.init(httpStatusCode: 404)))
+            default:
+                ReadObjectError.requestError(.service(.init(code: .unavailable, message: "404 not found in a path")))
+            }
+        let recorder = HomeStorageRecorder(metadataError: failure)
+        let home = home(recorder)
         do {
             _ = try await home.passphrase(with: makeContext())
-            Issue.record("Expected the authorization failure to propagate")
-        } catch let ShellError.terminated(_, stderr) {
-            #expect(stderr == diagnostic)
+            Issue.record("Expected initial read failure")
         } catch {
-            Issue.record("Unexpected error: \(error)")
+            #expect(!home.isItemNotFoundError(error))
         }
-
         do {
             try await home.pullState(context: makeContext())
-            Issue.record("Expected the state read failure to propagate")
-        } catch let ShellError.terminated(_, stderr) {
-            #expect(stderr == diagnostic)
+            Issue.record("Expected state read failure")
         } catch {
-            Issue.record("Unexpected error: \(error)")
+            #expect(!home.isItemNotFoundError(error))
         }
+        #expect(recorder.writes.isEmpty)
+        #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
+    }
 
-        let commands = await recorder.commands
-        let transfers = commands.filter { $0.contains("cp") }
-        #expect(transfers.count == 2)
-        #expect(transfers.allSatisfy { $0[$0.count - 2].hasPrefix("gs://") })
+    @Test("Errors after initial metadata never mean absent state", arguments: [false, true])
+    func bodyFailureIsFailClosed(checksumFailure: Bool) async throws {
+        let existing = try JSONEncoder().encode(["password": "existing"])
+        let failure: any Error =
+            checksumFailure
+            ? ReadObjectError.checksumMismatch(expected: "a", actual: "b", algorithm: "CRC32C")
+            : ReadObjectError.requestError(.service(.init(code: .notFound, message: "Generation disappeared")))
+        let recorder = HomeStorageRecorder(objects: [passphrasePath: existing], bodyError: failure)
+        let home = home(recorder)
+        do {
+            _ = try await home.passphrase(with: makeContext())
+            Issue.record("Expected complete-body validation failure")
+        } catch {
+            #expect(!home.isItemNotFoundError(error))
+        }
+        #expect(recorder.writes.isEmpty)
+        #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
+    }
+
+    @Test("Malformed stored JSON is a read failure")
+    func invalidJSONIsFailClosed() async {
+        let recorder = HomeStorageRecorder(objects: [passphrasePath: Data("not JSON".utf8)])
+        await #expect(throws: DecodingError.self) {
+            _ = try await home(recorder).passphrase(with: makeContext())
+        }
+        #expect(recorder.writes.isEmpty)
+        #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
+    }
+
+    @Test("Cancellation stops creation without race reconciliation", arguments: [false, true], [false, true])
+    func cancellationIsNotReconciled(passphrase: Bool, sdkCancellation: Bool) async {
+        let createError: any Error =
+            sdkCancellation
+            ? RequestError.service(.init(code: .cancelled, message: "Cancelled"))
+            : CancellationError()
+        let writeError: any Error =
+            sdkCancellation
+            ? WriteObjectError.requestError(.service(.init(code: .cancelled, message: "Cancelled")))
+            : CancellationError()
+        let recorder = HomeStorageRecorder(createError: createError, writeError: writeError)
+        await #expect(throws: CancellationError.self) {
+            if passphrase {
+                _ = try await home(recorder).passphrase(with: makeContext())
+            } else {
+                try await home(recorder).bootstrap(with: makeContext())
+            }
+        }
+        #expect(recorder.lists.count == (passphrase ? 0 : 1))
+        #expect(recorder.reads.count == (passphrase ? 1 : 0))
+    }
+
+    @Test("Cancelling an active download releases its handle and cannot write a passphrase")
+    func cancellationReleasesDownload() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let blocked = AsyncStream<Void>.makeStream()
+        let recorder = HomeStorageRecorder(onMetadata: {
+            started.continuation.yield(())
+            for await _ in blocked.stream {}
+            try Task.checkCancellation()
+        })
+        let home = home(recorder)
+        let operation = Task { try await home.passphrase(with: makeContext()) }
+        var iterator = started.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        operation.cancel()
+        await #expect(throws: CancellationError.self) { try await operation.value }
+        #expect(recorder.writes.isEmpty)
+        #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
+        started.continuation.finish()
+        blocked.continuation.finish()
     }
 }

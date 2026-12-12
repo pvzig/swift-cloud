@@ -29,15 +29,16 @@ extension Command {
 
         func invoke(with context: Context) async throws
 
-        func complete(with context: Context) async throws
     }
 }
 
 extension Command {
+    enum Preparation { case inspect, update, deploy }
+
     struct Prepared {
         let context: Context
         let client: Pulumi.Client
-        let outputs: Outputs
+        let previousStateDigest: String?
     }
 }
 
@@ -51,17 +52,21 @@ extension Command.RunCommand {
 }
 
 extension Command.RunCommand {
-    func prepare(with context: Context, buildTargets: Bool = false) async throws -> Command.Prepared {
+    func prepare(with context: Context, for action: Command.Preparation = .inspect) async throws -> Command.Prepared {
         // Bootstrap the home
         try await context.home.bootstrap(with: context)
 
-        // Restore external state if available
-        try await context.home.pullState(context: context)
+        // Restore external state if available, and fetch the passphrase. The two
+        // home items are independent, so fetch them concurrently.
+        async let pulledState = context.home.pullState(context: context, retryPublication: action != .inspect)
+        async let passphrase = context.home.passphrase(with: context)
+        let previousStateDigest = try await pulledState
 
         // Create pulumi client with passphrase
         let client = Pulumi.Client(
             context: context.name,
-            passphrase: try await context.home.passphrase(with: context)
+            stage: context.stage,
+            passphrase: try await passphrase
         )
 
         // Generate the project resources and collect outputs
@@ -75,9 +80,8 @@ extension Command.RunCommand {
             name: context.name,
             runtime: .yaml,
             backend: client.localProjectBackend(),
-            resources: context.store.resources.reduce(into: [:]) {
-                $0.merge($1.pulumiProjectResources()) { $1 }
-            },
+            config: context.store.projectSecretDefinitions,
+            resources: context.store.pulumiResources(),
             variables: context.store.variables.reduce(into: [:]) {
                 $0.merge($1.pulumiProjectVariables()) { $1 }
             },
@@ -87,18 +91,18 @@ extension Command.RunCommand {
         // Write pulumi configuration files
         try client.writePulumiProject(pulumiProject)
 
-        // Write SDK resource files
-        try writeSDKResources(.init(context.store.links.values))
+        // Write generated files that providers read, even during preview
+        try await context.prepareAssets()
 
         // Execute any builds
-        if buildTargets {
-            for build in context.store.builds {
-                try await build(context)
-            }
+        if action == .deploy {
+            try await context.buildTargets()
         }
 
         // Upsert our stack
         try await client.upsertStack(stage: context.stage)
+
+        try await client.configureProjectSecrets(context.store.projectSecrets)
 
         // Configure all providers
         for provider in context.project.providers {
@@ -112,34 +116,34 @@ extension Command.RunCommand {
         return Command.Prepared(
             context: context,
             client: client,
-            outputs: outputs
+            previousStateDigest: previousStateDigest
         )
     }
 }
 
 extension Command.RunCommand {
     func execute(context: Context) async throws {
-        await Context.$current.withValue(context) {
+        try await Context.$current.withValue(context) {
             UI.writeHeader()
-            do {
-                try await self.invoke(with: context)
-                try await self.complete(with: context)
-            } catch let ShellError.terminated(_, stderr) {
-                UI.error(stderr)
-            } catch {
-                UI.error(error)
+            if self is Command.CancelCommand {
+                try await invoke(with: context)
+            } else {
+                try await WorkspaceLock.withLock(at: Context.cloudDirectory) {
+                    try await invoke(with: context)
+                }
             }
             UI.writeFooter()
         }
     }
 }
 
-extension Command.RunCommand {
-    func complete(with context: Context) async throws {
-        do {
-            try await context.home.pushState(context: context)
-        } catch {
-            UI.error(error)
+extension Command.Prepared {
+    /// Only an operation that has reached the Pulumi mutation may publish a checkpoint.
+    func mutate(_ command: String, arguments: [String], onEvent: ShellEventHandler?) async throws -> String {
+        try await StackCheckpoint(context: context).withMutation(
+            home: context.home, context: context, baseDigest: previousStateDigest
+        ) {
+            try await client.invokeOnStack(command: command, arguments: arguments, onEvent: onEvent)
         }
     }
 }

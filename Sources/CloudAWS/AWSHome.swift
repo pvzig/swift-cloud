@@ -34,14 +34,31 @@ extension AWS {
         public func getItem<T: HomeProviderItem>(fileName: String, with context: Context) async throws -> T {
             let bucketName = try await s3BucketName()
             let key = contextualFileName(fileName, with: context)
-            let response = try await s3.getObject(.init(bucket: bucketName, key: key))
-            let data = try await response.body.collect(upTo: 1024 * 1024)
+            let response: S3.GetObjectOutput
+            do {
+                response = try await s3.getObject(.init(bucket: bucketName, key: key))
+            } catch let error as any AWSErrorType where error.errorCode == "AccessDenied" {
+                throw Error.itemAccessDenied(bucket: bucketName, key: key)
+            }
+            // Pulumi state grows with the stack, so read the whole object rather
+            // than a fixed cap that would eventually block every command.
+            let limit = response.contentLength.map { Int(clamping: $0) } ?? Self.maximumItemSize
+            let data = try await response.body.collect(upTo: limit)
             return try JSONDecoder().decode(T.self, from: data)
         }
 
         public func isItemNotFoundError(_ error: any Swift.Error) -> Bool {
+            Self.isItemNotFound(error)
+        }
+
+        /// S3 only reports a missing key as `NoSuchKey` when the caller may list
+        /// the bucket; otherwise it answers `AccessDenied`, which is
+        /// indistinguishable from a denied read and so is never treated as absence.
+        static func isItemNotFound(_ error: any Swift.Error) -> Bool {
             (error as? any AWSErrorType)?.errorCode == "NoSuchKey"
         }
+
+        static let maximumItemSize = 512 * 1024 * 1024
     }
 }
 
@@ -71,8 +88,23 @@ extension AWS.Home {
 }
 
 extension AWS.Home {
-    public enum Error: Swift.Error {
+    public enum Error: Swift.Error, CustomStringConvertible {
         case invalidAccount
+        case itemAccessDenied(bucket: String, key: String)
+
+        public var description: String {
+            switch self {
+            case .invalidAccount:
+                "Unable to determine the AWS account for the Swift Cloud home bucket."
+            case .itemAccessDenied(let bucket, let key):
+                """
+                Access denied reading s3://\(bucket)/\(key). S3 reports a missing object as \
+                access denied unless the caller has s3:ListBucket on the bucket, so Swift Cloud \
+                cannot tell whether this item exists. Grant s3:ListBucket on \(bucket) in \
+                addition to s3:GetObject and s3:PutObject.
+                """
+            }
+        }
     }
 
     private func awsAccountId() async throws -> String {

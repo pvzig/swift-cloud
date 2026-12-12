@@ -28,24 +28,25 @@ extension GCP {
                 transportTopic == nil || eventType == "google.cloud.pubsub.topic.v1.messagePublished",
                 "a custom transport topic requires the Pub/Sub messagePublished event type"
             )
-            // Owned by the service account so triggers that share an identity do not
-            // declare competing owners for the same project IAM binding.
-            eventReceiverGrant = serviceAccount.projectRole(.eventarcEventReceiver)
-            target.grantInvocation(to: serviceAccount)
+            let projectID = GCP.projectID(options: options, context: context)
+            // Project-level grants live in the trigger's project and go through the
+            // shared project-role owner, so triggers that share an identity do not
+            // declare competing bindings.
+            eventReceiverGrant = GCP.projectRoleGrant(
+                .eventarcEventReceiver,
+                member: serviceAccount.member,
+                bindingName: serviceAccount.resource.chosenName,
+                options: options,
+                context: context
+            )
+            target.grantInvocation(to: serviceAccount, options: options, context: context)
             if eventType.hasPrefix("google.cloud.storage.") {
-                let storageIdentity = ServiceIdentity.shared(
-                    .storage,
-                    options: options,
-                    context: context
-                )
-                storagePublisherGrant = GCP.sharedResource(
-                    name: "\(storageIdentity.resource.chosenName)-pubsub-publisher-project-role",
-                    type: "gcp:projects:IAMMember",
-                    properties: [
-                        "project": context.gcpProjectID,
-                        "role": GCP.IAMRole.pubSubPublisher.rawValue,
-                        "member": storageIdentity.member,
-                    ],
+                // Cloud Storage publishes its events to Pub/Sub as its own service
+                // agent, which has no primary ServiceIdentity email.
+                storagePublisherGrant = GCP.projectRoleGrant(
+                    .pubSubPublisher,
+                    member: GCP.storageServiceAgentMember(options: options, context: context),
+                    bindingName: "storage-service-agent",
                     options: options,
                     context: context
                 )
@@ -58,7 +59,7 @@ extension GCP {
                 name: name,
                 type: "gcp:eventarc:Trigger",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "name": tokenize(context.gcpStage, name, maxLength: 63),
                     "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
                     "serviceAccount": serviceAccount.email,
@@ -85,15 +86,31 @@ extension GCP.EventarcTrigger {
 
     public struct Criterion: Sendable {
         public let attribute: String
-        public let value: String
+        public let value: any Input<String>
         public let operatorName: String?
 
-        public init(attribute: String, value: String, operator operatorName: String? = nil) {
+        /// Matches events whose `attribute` equals `value`.
+        ///
+        /// `value` is matched against the event, so it must be the physical name,
+        /// such as a bucket's generated name. Pass an output such as
+        /// `bucket.name`, or use ``bucket(_:)``.
+        public init(
+            attribute: String,
+            value: any Input<String>,
+            operator operatorName: String? = nil
+        ) {
             precondition(attribute.isEmpty == false, "criterion attributes must not be empty")
-            precondition(value.isEmpty == false, "criterion values must not be empty")
+            if let literal = value as? String {
+                precondition(literal.isEmpty == false, "criterion values must not be empty")
+            }
             self.attribute = attribute
             self.value = value
             self.operatorName = operatorName
+        }
+
+        /// Matches Cloud Storage events from `bucket`.
+        public static func bucket(_ bucket: GCP.Bucket) -> Self {
+            .init(attribute: "bucket", value: bucket.name)
         }
 
         fileprivate var properties: AnyEncodable {
@@ -124,12 +141,22 @@ extension GCP.EventarcTrigger {
             }
         }
 
-        fileprivate func grantInvocation(to serviceAccount: GCP.ServiceAccount) {
+        fileprivate func grantInvocation(
+            to serviceAccount: GCP.ServiceAccount,
+            options: Resource.Options?,
+            context: Context
+        ) {
             switch self {
             case .cloudRun(let service, _):
                 service.allowInvocation(from: serviceAccount)
             case .workflow:
-                serviceAccount.grantProjectRole(.workflowsInvoker)
+                _ = GCP.projectRoleGrant(
+                    .workflowsInvoker,
+                    member: serviceAccount.member,
+                    bindingName: serviceAccount.resource.chosenName,
+                    options: options,
+                    context: context
+                )
             }
         }
     }

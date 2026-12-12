@@ -32,6 +32,7 @@ struct DeploymentGraphTests {
         let batchIdentity = GCP.ServiceAccount("batch-worker", options: options, context: context)
         let eventIdentity = GCP.ServiceAccount("event-receiver", options: options, context: context)
         let gatewayIdentity = GCP.ServiceAccount("gateway-identity", options: options, context: context)
+        let apiIdentity = GCP.ServiceAccount("public-api", options: options, context: context)
         let schedulerIdentity = GCP.ServiceAccount("job-scheduler", options: options, context: context)
         let taskIdentity = GCP.ServiceAccount("task-dispatcher", options: options, context: context)
         let taskProducerIdentity = GCP.ServiceAccount("task-producer", options: options, context: context)
@@ -136,7 +137,7 @@ struct DeploymentGraphTests {
             eventType: "google.cloud.storage.object.v1.finalized",
             target: .cloudRun(service, path: "/events/storage"),
             serviceAccount: eventIdentity,
-            criteria: [.init(attribute: "bucket", value: "assets")],
+            criteria: [.bucket(bucket)],
             options: options,
             context: context
         )
@@ -147,11 +148,20 @@ struct DeploymentGraphTests {
             options: options,
             context: context
         ).allowEnqueuing(from: taskProducerIdentity)
+        // API Gateway reaches backends through their public URL, so its backend
+        // is a separate service with unrestricted ingress.
+        let publicAPI = GCP.CloudRunService(
+            "public-api-backend",
+            image: image.reference,
+            serviceAccount: apiIdentity,
+            options: options,
+            context: context
+        ).link(firestore)
         _ = GCP.APIGateway(
             "public-api",
             document: .openAPI(contents: "openapi: 3.0.0"),
             serviceAccount: gatewayIdentity,
-            backends: [service],
+            backends: [publicAPI],
             options: options,
             context: context
         )
@@ -200,6 +210,7 @@ struct DeploymentGraphTests {
         #expect(resources.count == context.store.resources.count)
         #expect(resources.count >= 90)
         #expect(context.store.builds.count == 1)
+        // Four lookups plus the Cloud Storage service agent for the Eventarc trigger.
         #expect(context.store.variables.count == 5)
     }
 }

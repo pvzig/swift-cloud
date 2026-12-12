@@ -7,9 +7,7 @@ extension GCP {
         public let api: Resource
         public let configuration: Resource
         public let gateway: Resource
-        public let serviceIdentity: ServiceIdentity
         public let serviceAccount: ServiceAccount
-        public let tokenCreatorGrant: Resource
 
         public var name: Output<String> {
             gateway.name
@@ -33,14 +31,22 @@ extension GCP {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
+            for backend in backends {
+                // API Gateway reaches backends over their public run.app URL.
+                precondition(
+                    backend.ingress == .all,
+                    "API Gateway backends must allow all ingress; internal ingress rejects gateway requests"
+                )
+            }
             self.serviceAccount = serviceAccount
+            let projectID = GCP.projectID(options: options, context: context)
             let apiID = tokenize(context.gcpStage, name, maxLength: 63)
 
             api = Resource(
                 name: "\(name)-api",
                 type: "gcp:apigateway:Api",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "apiId": apiID,
                     "displayName": displayName,
                 ],
@@ -48,17 +54,10 @@ extension GCP {
                 context: context
             )
 
-            serviceIdentity = ServiceIdentity.shared(
-                .apiGateway,
-                options: options,
-                context: context
-            )
-            // Owned by the service account so several gateways can share one backend
-            // identity without declaring competing grants for the same binding.
-            tokenCreatorGrant = serviceAccount.serviceAccountRole(
-                .serviceAccountTokenCreator,
-                to: serviceIdentity.member
-            )
+            // API Gateway's own service agent already has the token-minting
+            // permission it needs through roles/apigateway.serviceAgent. The
+            // deploying identity needs roles/iam.serviceAccountUser on
+            // `serviceAccount` to attach it to the configuration.
             for backend in backends {
                 backend.allowInvocation(from: serviceAccount)
             }
@@ -67,7 +66,7 @@ extension GCP {
                 name: "\(name)-configuration",
                 type: "gcp:apigateway:ApiConfig",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "api": api.output.keyPath("apiId"),
                     // Pulumi resolves document and identity outputs before deciding
                     // whether to replace this immutable config. Let the provider
@@ -84,22 +83,23 @@ extension GCP {
                             "googleServiceAccount": serviceAccount.email
                         ]
                     ],
-                    "openapiDocuments": document.openapiDocuments,
+                    "openapiDocuments": document.openapiDocuments(context: context),
                     "grpcServices": document.grpcServices,
-                    "managedServiceConfigs": document.managedServiceConfigurations,
+                    "managedServiceConfigs": document.managedServiceConfigurations(context: context),
                 ],
                 options: options,
                 context: context,
-                dependsOn: [api, tokenCreatorGrant]
+                dependsOn: [api]
             )
 
             gateway = Resource(
                 name: name,
                 type: "gcp:apigateway:Gateway",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "region": GCP.resolvedRegion(location, options: options, context: context).rawValue,
-                    "gatewayId": apiID,
+                    // Gateway IDs are limited to 49 characters, unlike API IDs.
+                    "gatewayId": tokenize(context.gcpStage, name, maxLength: 49),
                     "displayName": displayName,
                     "apiConfig": configuration.id,
                 ],
@@ -122,7 +122,7 @@ extension GCP.APIGateway {
         )
         case openAPI(contents: String, path: String = "openapi.yaml")
 
-        fileprivate var openapiDocuments: AnyEncodable? {
+        fileprivate func openapiDocuments(context: Context) -> AnyEncodable? {
             switch self {
             case .grpc:
                 nil
@@ -131,7 +131,7 @@ extension GCP.APIGateway {
                     [
                         "document": [
                             "path": path,
-                            "contents": ["fn::toBase64": contents],
+                            "contents": ["fn::toBase64": GCP.literal(contents, context: context)],
                         ]
                     ]
                 ]
@@ -154,13 +154,13 @@ extension GCP.APIGateway {
             }
         }
 
-        fileprivate var managedServiceConfigurations: AnyEncodable? {
+        fileprivate func managedServiceConfigurations(context: Context) -> AnyEncodable? {
             switch self {
             case .grpc(_, _, let serviceConfiguration, let configurationPath):
                 [
                     [
                         "path": configurationPath,
-                        "contents": ["fn::toBase64": serviceConfiguration],
+                        "contents": ["fn::toBase64": GCP.literal(serviceConfiguration, context: context)],
                     ]
                 ]
             case .openAPI:

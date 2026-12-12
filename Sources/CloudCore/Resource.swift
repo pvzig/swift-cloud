@@ -10,17 +10,54 @@ public struct Resource: Sendable {
     public let type: String
     public let context: Context
     public let properties: AnyEncodable?
-    public internal(set) var dependsOn: [any ResourceProvider]?
+    public let dependsOn: [any ResourceProvider]?
     public let options: Options?
     public let existingId: String?
     public let maxNameLength: Int
 
-    fileprivate var internalName: String {
-        return tokenize(context.stage, chosenName, maxLength: maxNameLength)
-    }
+    /// The Pulumi logical name. Computed once because every output reference
+    /// and dependency edge renders it.
+    let internalName: String
 
     public init(
         name: String,
+        type: String,
+        properties: AnyEncodable?,
+        options: Options?,
+        context: Context,
+        dependsOn: [any ResourceProvider]? = nil,
+        existingId: String? = nil,
+        maxNameLength: Int = 55
+    ) {
+        self.init(
+            unregisteredName: name, type: type, properties: properties, options: options, context: context,
+            dependsOn: dependsOn, existingId: existingId, maxNameLength: maxNameLength)
+        context.store.track(self)
+    }
+
+    /// Registers one owner for repeated declarations of the same lookup or shared
+    /// resource. A provider scope can identify equivalent regional providers for
+    /// a project-wide resource. The first declaration supplies its properties.
+    public static func shared(
+        name: String,
+        type: String,
+        properties: AnyEncodable?,
+        options: Options?,
+        context: Context,
+        dependsOn: [any ResourceProvider]? = nil,
+        existingId: String? = nil,
+        maxNameLength: Int = 55,
+        providerScope: String? = nil
+    ) -> Resource {
+        let candidate = Resource(
+            unregisteredName: name, type: type, properties: properties, options: options, context: context,
+            dependsOn: dependsOn, existingId: existingId, maxNameLength: maxNameLength)
+        let scope = providerScope ?? options?.provider?.output.description ?? ""
+        return context.store.register(candidate, sharedScope: scope)
+    }
+
+    private init(
+        unregisteredName name: String,
         type: String,
         properties: AnyEncodable?,
         options: Options?,
@@ -38,28 +75,30 @@ public struct Resource: Sendable {
         self.options = options
         self.existingId = existingId
         self.maxNameLength = maxNameLength
-        context.store.track(self)
+        self.internalName = tokenize(context.stage, name, maxLength: maxNameLength)
     }
 
     func pulumiProjectResources() -> Pulumi.Project.Resources {
+        [internalName: pulumiDefinition]
+    }
+
+    var pulumiDefinition: Pulumi.Project.Resource {
         let options = context.store.renderOptions(for: self)
         var dependencyNames = Set<String>()
         let dependencies = ((options?.dependsOn ?? []) + (dependsOn ?? [])).filter {
-            dependencyNames.insert($0.output.description).inserted
+            dependencyNames.insert($0.resource.internalName).inserted
         }
-        return [
-            internalName: .init(
-                type: type,
-                properties: properties,
-                options: dependencies.isEmpty && options == nil
-                    ? nil
-                    : .init(
-                        dependsOn: dependencies.isEmpty ? nil : dependencies.map { $0.output },
-                        protect: options?.protect,
-                        provider: options?.provider?.output),
-                get: existingId.map { .init(id: $0) }
-            )
-        ]
+        return .init(
+            type: type,
+            properties: properties,
+            options: dependencies.isEmpty && options == nil
+                ? nil
+                : .init(
+                    dependsOn: dependencies.isEmpty ? nil : dependencies.map { $0.output },
+                    protect: options?.protect,
+                    provider: options?.provider?.output),
+            get: existingId.map { .init(id: $0) }
+        )
     }
 }
 
@@ -76,7 +115,7 @@ extension Resource {
         options: Options? = nil,
         context: Context = .current
     ) -> Resource {
-        .init(
+        .shared(
             name: "\(type):\(id)",
             type: type,
             properties: nil,

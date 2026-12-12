@@ -19,7 +19,7 @@ extension AWS {
         }
 
         public var defaultSecurityGroup: Resource {
-            .init(
+            .shared(
                 name: "\(resource.chosenName)-default-sg",
                 type: "aws:ec2:DefaultSecurityGroup",
                 properties: [
@@ -94,7 +94,7 @@ extension AWS.VPC {
         context: Context = .current
     ) -> AWS.VPC {
         .init(
-            resource: .init(
+            resource: .shared(
                 name: "default-vpc",
                 type: "awsx:ec2:DefaultVpc",
                 properties: nil,

@@ -36,7 +36,7 @@ extension GCP {
                 name: name,
                 type: "gcp:redis:Instance",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, maxLength: 40),
                     "region": GCP.resolvedRegion(location, options: options, context: context).rawValue,
                     "tier": tier.rawValue,
@@ -64,14 +64,6 @@ extension GCP.Cache {
 }
 
 extension GCP.Cache: GCPLinkable {
-    public var actions: [String] {
-        []
-    }
-
-    public var resources: [Output<String>] {
-        [cache.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "cache",

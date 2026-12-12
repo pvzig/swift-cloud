@@ -48,7 +48,7 @@ extension GCP {
                 name: name,
                 type: "gcp:firestore:Database",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": physicalDatabaseID,
                     "locationId": locationID
                         ?? GCP.resolvedRegion(nil, options: options, context: context).rawValue,
@@ -61,18 +61,30 @@ extension GCP {
                     "deleteProtectionState": (deletionProtection ?? context.isProduction)
                         ? "DELETE_PROTECTION_ENABLED"
                         : "DELETE_PROTECTION_DISABLED",
+                    // The provider defaults to ABANDON, which leaves the database
+                    // behind on removal or replacement and makes the next create of
+                    // the same ID fail. Deletion protection still blocks deletes.
+                    "deletionPolicy": "DELETE",
                 ],
                 options: options,
                 context: context
             )
             let databaseResource = database
 
-            self.indexes = indexes.enumerated().map { offset, index in
+            // Indexes are named by their definition rather than their position,
+            // so reordering the list changes nothing, and changing an index creates
+            // the new one before deleting the old.
+            let indexNames = indexes.map { "\(name)-\(Self.identity(of: $0))" }
+            precondition(
+                Set(indexNames).count == indexNames.count,
+                "Firestore indexes must not be declared twice"
+            )
+            self.indexes = zip(indexes, indexNames).map { index, indexName in
                 Resource(
-                    name: "\(name)-\(index.collection)-index-\(offset + 1)",
+                    name: indexName,
                     type: "gcp:firestore:Index",
                     properties: [
-                        "project": context.gcpProjectID,
+                        "project": GCP.projectID(options: options, context: context),
                         "database": physicalDatabaseID,
                         "collection": index.collection,
                         "queryScope": index.queryScope.rawValue,
@@ -122,6 +134,11 @@ extension GCP.FirestoreDatabase {
         }
     }
 
+    fileprivate static func identity(of index: Index) -> String {
+        let fields = index.fields.map(\.identity).joined(separator: ",")
+        return "\(index.collection)-index-\(digest(index.queryScope.rawValue, fields))"
+    }
+
     public enum QueryScope: String, Sendable {
         case collection = "COLLECTION"
         case collectionGroup = "COLLECTION_GROUP"
@@ -132,6 +149,14 @@ extension GCP.FirestoreDatabase {
         case arrayContains(String)
         case ascending(String)
         case descending(String)
+
+        fileprivate var identity: String {
+            switch self {
+            case .arrayContains(let path): "\(path):contains"
+            case .ascending(let path): "\(path):asc"
+            case .descending(let path): "\(path):desc"
+            }
+        }
 
         fileprivate var properties: AnyEncodable {
             switch self {
@@ -147,14 +172,6 @@ extension GCP.FirestoreDatabase {
 }
 
 extension GCP.FirestoreDatabase: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.datastoreUser.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [database.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "firestore",
@@ -167,6 +184,15 @@ extension GCP.FirestoreDatabase: GCPLinkable {
     }
 
     public func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider] {
-        [serviceAccount.projectRole(.datastoreUser)]
+        [
+            GCP.projectRoleGrant(
+                .datastoreUser,
+                member: serviceAccount.member,
+                bindingName: serviceAccount.resource.chosenName,
+                restrictedTo: "projects/\(database.gcpProjectID)/databases/\(databaseID)",
+                options: database.options,
+                context: database.context
+            )
+        ]
     }
 }

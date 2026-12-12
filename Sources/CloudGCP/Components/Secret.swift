@@ -13,6 +13,11 @@ extension GCP {
             secret.name
         }
 
+        /// Canonical Secret Manager resource identifier.
+        public var id: Output<String> {
+            "projects/\(secret.gcpProjectID)/secrets/\(secretID)"
+        }
+
         public var secretID: Output<String> {
             secret.output.keyPath("secretId")
         }
@@ -27,7 +32,7 @@ extension GCP {
                 name: name,
                 type: "gcp:secretmanager:Secret",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "secretId": tokenize(context.gcpStage, name, maxLength: 255),
                     "replication": ["auto": [:] as [String: String]],
                     "deletionProtection": deletionProtection ?? context.isProduction,
@@ -51,31 +56,27 @@ extension GCP.Secret {
             name: "\(secret.chosenName)-accessor-\(serviceAccount.resource.chosenName)",
             type: "gcp:secretmanager:SecretIamMember",
             properties: [
-                "project": secret.context.gcpProjectID,
+                "project": secret.gcpProjectID,
                 "secretId": secretID,
                 "role": GCP.IAMRole.secretAccessor.rawValue,
                 "member": serviceAccount.member,
             ],
-            options: secret.options,
+            options: GCP.derivedOptions(secret.options),
             context: secret.context
         )
     }
 }
 
 extension GCP.Secret: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.secretAccessor.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [secret.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "secret",
             name: secret.chosenName,
-            properties: ["name": secretID]
+            properties: [
+                "name": secretID,
+                "id": id,
+                "project": secret.gcpProjectID,
+            ]
         )
     }
 

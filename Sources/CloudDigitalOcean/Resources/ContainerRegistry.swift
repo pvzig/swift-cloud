@@ -13,7 +13,7 @@ extension DigitalOcean {
         }
 
         public var credentials: ContainerRegistryDockerCredentials {
-            .init(resource.chosenName, registryName: resource.name, options: resource.options)
+            .init(registry: self)
         }
 
         public init(
@@ -46,11 +46,22 @@ extension DigitalOcean.ContainerRegistry {
 }
 
 extension DigitalOcean.ContainerRegistry {
-    public static func shared(options: Resource.Options? = nil) -> Self {
+    public static func shared(options: Resource.Options? = nil, context: Context = .current) -> Self {
         let suffix = options?.provider.map { $0.resource.chosenName } ?? ""
         return .init(
-            "shared-image-repository-\(suffix)",
-            options: .provider(options?.provider)
-        )
+            resource: .shared(
+                name: "shared-image-repository-\(suffix)",
+                type: "digitalocean:ContainerRegistry",
+                properties: [
+                    "subscriptionTierSlug": SubscriptionTier.basic.rawValue,
+                    "region": DigitalOcean.Region.nyc3.rawValue,
+                ],
+                options: .provider(options?.provider),
+                context: context
+            ))
+    }
+
+    private init(resource: Resource) {
+        self.resource = resource
     }
 }

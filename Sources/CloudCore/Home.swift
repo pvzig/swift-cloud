@@ -8,16 +8,26 @@ public struct HomeProviderPassphrase: HomeProviderItem {
     fileprivate init() throws {
         self.password = try Data.random(length: 32).hexEncodedString()
     }
+
+    /// Generates a new random passphrase, for providers that customize how a
+    /// missing passphrase is created.
+    public static func generate() throws -> Self {
+        try Self()
+    }
 }
 
 public protocol HomeProvider: Sendable {
     func bootstrap(with context: Context) async throws
 
-    /// Returns whether `error` means that a requested home item does not exist.
+    /// Returns whether `error`, thrown by ``getItem(fileName:with:)``, means that
+    /// the requested home item does not exist.
     ///
     /// Providers must distinguish absence from authentication, authorization,
-    /// transport, and tooling failures. Swift Cloud only creates replacement
-    /// state for an item that is known to be absent.
+    /// transport, and tooling failures. Swift Cloud only creates a new passphrase
+    /// or starts from empty state for an item that is known to be absent, so
+    /// misclassifying a failure as absence can make existing secrets
+    /// undecryptable. There is deliberately no default implementation: a
+    /// provider that forwards to another home should forward this too.
     func isItemNotFoundError(_ error: any Error) -> Bool
 
     func passphrase(with context: Context) async throws -> String
@@ -28,10 +38,6 @@ public protocol HomeProvider: Sendable {
 }
 
 extension HomeProvider {
-    public func isItemNotFoundError(_ error: any Error) -> Bool {
-        false
-    }
-
     public func passphrase(with context: Context) async throws -> String {
         let fileName = "passphrase"
         do {
@@ -55,31 +61,12 @@ extension HomeProvider {
 }
 
 extension HomeProvider {
-    private func localStatePath(context: Context) -> String {
-        "\(Context.cloudDirectory)/.pulumi/stacks/\(context.name)/\(context.stage).json"
+    @discardableResult
+    internal func pullState(context: Context, retryPublication: Bool = false) async throws -> String? {
+        try await StackCheckpoint(context: context).restore(
+            from: self, context: context, retryPublication: retryPublication)
     }
 
-    internal func hasLocalState(context: Context) -> Bool {
-        FileManager.default.fileExists(atPath: localStatePath(context: context))
-    }
-
-    internal func pullState(context: Context) async throws {
-        do {
-            let state: AnyCodable = try await getItem(fileName: "state", with: context)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(state)
-            try Files.createFile(atPath: localStatePath(context: context), contents: data)
-        } catch let error where isItemNotFoundError(error) {
-            return
-        }
-    }
-
-    internal func pushState(context: Context) async throws {
-        let data = try Files.readFile(atPath: localStatePath(context: context))
-        let state = try JSONDecoder().decode(AnyCodable.self, from: data)
-        try await putItem(state, fileName: "state", with: context)
-    }
 }
 
 extension AnyCodable: HomeProviderItem {}

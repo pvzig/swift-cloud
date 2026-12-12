@@ -48,7 +48,7 @@ extension Context {
 
     public static let userCloudDirectory = "\(Files.userHomeDirectoryPath())/.cloud"
 
-    public static let cloudSDKResourcesDirectory = "\(buildDirectory)/checkouts/swift-cloud/Sources/CloudSDK/_Resources"
+    public static let cloudSDKResourcesDirectory = "\(projectDirectory)/\(SDKResources.relativeDirectory)"
 
     public static let environment = Files.currentEnvironment()
 }

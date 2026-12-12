@@ -19,7 +19,7 @@ extension AWS {
     }
 }
 
-extension Output<AWS.SES.GetDomainIdentity>: Linkable {
+extension Output<AWS.SES.GetDomainIdentity>: LinkMetadataProvider, Linkable {
     public var name: Output<String> {
         self.domain
     }

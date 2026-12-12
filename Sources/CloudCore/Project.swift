@@ -29,22 +29,22 @@ extension Project {
 
 extension Project {
     public static func main() async throws {
-        let command = try? Command.parseAsRoot()
-        switch command {
-        case let command as Command.RunCommand:
-            let stage = try await command.stage()
+        do {
+            var parsed = try Command.parseAsRoot()
+            guard let command = parsed as? any Command.RunCommand else {
+                try parsed.run()
+                return
+            }
             let context = try await Context(
-                stage: stage,
+                stage: command.stage(),
                 project: Self(),
                 package: .current(),
                 store: .init(),
                 builder: .init()
             )
             try await command.execute(context: context)
-        default:
-            UI.newLine()
-            UI.error("Invalid command: ensure you pass a stage, ie: --stage prod")
-            UI.newLine()
+        } catch {
+            Command.exit(withError: error)
         }
     }
 }

@@ -73,6 +73,13 @@ extension Pulumi.Plugin {
         repo: "pulumi/pulumi-random"
     )
 
+    // https://github.com/pulumi/pulumi-str
+    public static let str = Pulumi.Plugin(
+        name: "str",
+        version: "1.0.0",
+        repo: "pulumi/pulumi-str"
+    )
+
     // https://github.com/pulumiverse/pulumi-vercel
     public static let vercel = Pulumi.Plugin(
         name: "vercel",

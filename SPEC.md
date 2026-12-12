@@ -30,7 +30,8 @@ equivalent.
   - literal and Secret Manager environment values; and
   - Cloud SQL and Secret Manager volumes.
 - Support Pub/Sub topics, IAM publisher grants, pull or authenticated push
-  subscriptions, retry policy, and dead-letter policy.
+  subscriptions, retry policy, dead-letter policy, ordering, filters, retained
+  acknowledged messages, and pull-only exactly-once delivery.
 - Support PostgreSQL and MySQL Cloud SQL instances and logical databases.
 - Store Swift Cloud passphrases and stack snapshots in a project-owned Cloud
   Storage bucket by default.
@@ -71,6 +72,10 @@ equivalent.
   `GCP.ServiceAccount.projectRole`, and service-account role bindings from
   `GCP.ServiceAccount.serviceAccountRole`, so components never declare
   competing owners for one IAM binding or one service agent.
+- The graph store owns each rendered Pulumi resource name. An ordinary
+  declaration must have a unique name. Explicit shared resources and lookups
+  reuse one owner and merge dependencies and protection atomically. Concurrent
+  graph construction also preserves environment entries, outputs and build hooks.
 - Project-scoped resources are shared by logical identity and provider project.
   Repeated declarations merge ordering and protection options, while API
   activation is always retained on destroy so one stack cannot disable a
@@ -93,32 +98,51 @@ equivalent.
 - GCP edge addresses are published as A records for every DNS provider. A
   `GCP.DNS` value references an existing Cloud DNS managed zone, while its
   general alias operation emits a CNAME for hostname targets.
-- CDN path prefixes are normalized to `/*` rules, certificate physical names
-  include the hostname digest, and every Cloud Run origin uses its own region.
+- CDN path prefixes are normalized to `/*` rules and every Cloud Run origin uses
+  its own region. Origins are identified by a digest of their path rather than
+  their position. Certificate logical and physical names include the hostname
+  digest, so a hostname change creates the new certificate before the old one,
+  still referenced by the proxy, is deleted.
 - API Gateway configurations are immutable. A stable `apiConfigIdPrefix`
   leaves room for the provider's unique suffix, so every replacement receives
   a new ID and repoints the gateway. This also covers resolved document and
   service-account changes that retain the same Swift Output interpolation
   tokens. Migrating from explicit config IDs replaces the config once.
-- Container images provide Pulumi an inline Dockerfile and opt out of image
-  builds during previews. Deployments still build the release binary before
-  Pulumi builds and pushes the image.
-- Cloud Run secret environment names must be unique after normalization so the
-  generated service, job, worker pool, or sidecar never contains duplicate
-  environment-variable entries. Literal environment keys are normalized once.
+- Container images write their Dockerfile and a Dockerfile-specific ignore file
+  for every command, because docker-build validates the file during previews,
+  and opt out of image builds during previews. The ignore file admits only the
+  build products the Dockerfile copies, which overrides a project
+  `.dockerignore` that excludes `.build` and keeps `.cloud` state out of the
+  context hash. Deployments still build the release binary, once per target,
+  before Pulumi builds and pushes the image.
+- Cloud Run secret and literal environment names must be unique after
+  normalization so the generated service, job, worker pool, or sidecar never
+  contains duplicate environment-variable entries or a winner chosen by hash
+  order. Literal text is escaped for Pulumi YAML except for `${...}` references
+  to declared resources and variables.
 - GCP linking is provider-specific because Google IAM grants roles on projects
   and individual resources rather than accepting AWS-style inline policies.
-  Native links return their concrete IAM grants and add them as workload
-  dependencies so Cloud Run cannot race the authorization it needs at startup.
+  Binding metadata is shared across providers. AWS policy links and GCP grants
+  have separate Swift protocols. Native links return their concrete IAM grants and add them as workload
+  dependencies so Cloud Run cannot race the authorization it needs at startup,
+  except for a consumer that the linked resource itself delivers to, such as a
+  queue's target service. Link environment values for such resources are built
+  without referring to the resource, so neither edge forms a cycle.
+- Project-level grants for a linked resource are created in that resource's
+  project. Derived IAM grants and shared service agents take only the provider
+  from their source resource, never `protect` or `dependsOn`.
 - Provider-facing physical names apply each resource's length limit after all
   stage and component suffixes are included; Memorystore uses 40 characters and
   Compute resources use 63.
 - Firestore creates a stage-scoped named database by default. The project-global
   `(default)` database remains available only through an explicit `databaseID`.
+  Firestore links grant the workload access to the selected database through
+  a database-specific condition on its project IAM member.
 - Infrastructure-managed Pub/Sub subscriptions never expire unless callers opt
   into an inactivity duration. All protobuf duration strings preserve
-  fractional seconds, rounding floating-point representation residue to the
-  nearest nanosecond rather than trapping.
+  fractional seconds with the canonical 3, 6, or 9 digits, rounding
+  floating-point representation residue to the nearest nanosecond rather than
+  trapping.
 - Subscription retry backoff is capped at 600 seconds. Dead-letter policies
   create the Pub/Sub service-agent publisher and subscriber grants required for
   forwarding to work.
@@ -165,15 +189,28 @@ equivalent.
   password-based database users require an explicit secret-input contract that
   Swift Cloud does not currently expose. Cloud SQL supports passwordless IAM
   service-account users instead.
-- The GCS home provider shells out through Swift Cloud's existing subprocess
-  boundary to the authenticated `gcloud storage` CLI. It does not add a second
-  GCP authentication implementation to the framework.
+- The GCS home uses Google's Storage SDK and ADC through lazily created, shared
+  data/control clients. Callers can supply `ClientOptions` or protocol clients.
+  Existing bucket names, object paths and JSON payloads remain compatible.
 - Home reads fail closed: only a provider-confirmed missing item may create a
   new passphrase or start from absent state. GCS bootstrap tolerates a verified
   concurrent bucket-create winner, and authentication, authorization,
-  transport, or executable failures propagate without overwriting state.
-  Object reads recognize `gcloud storage cp`'s unmatched-object diagnostic,
-  allowing an empty home bucket to initialize state and its passphrase.
+  transport, checksum, decoding, and cancellation failures propagate. Only a
+  typed initial-read NOT_FOUND establishes absence; resumed-body failures never
+  initialize state. Passphrases use generation-match zero and read back a
+  concurrent winner. Stack snapshot writes retain the existing unconditional
+  contract; this transport change does not add distributed locking.
+- Each stage has its own Pulumi project directory and explicit stack selection.
+  Commands that consume shared build artifacts serialize within one checkout.
+  Cancel addresses the stage in the local backend while a deployment is running.
+- Deploy, refresh and remove publish Pulumi checkpoints, including partial
+  updates after a failure. A local pending marker preserves unpublished work.
+  A subsequent mutation retries publication when the Home still matches the
+  recorded base. Conflicting updates require reconciliation. Build, preview,
+  outputs and cancel do not publish state. CLI failures exit unsuccessfully.
+- Built-in providers declare which settings are secret. Named credentials use
+  references to encrypted stack configuration. Cloudflare Home checks the HTTP
+  status of KV writes. Public Lambda URL invocation grants are URL-scoped.
 - Pulumi inherits the caller's `PATH`, allowing Docker credential helpers from
   Homebrew and Google Cloud SDK installations to remain discoverable.
 - There is no native Swift runtime for Cloud Run functions. Swift functions
@@ -189,10 +226,41 @@ equivalent.
 
 ## Dependency versions
 
+- Swift 6.3 or later and macOS 26 or later are required; mise uses the repository's
+  pinned development toolchain.
 - Pulumi GCP provider `9.33.0`, verified as the latest GitHub release on
   2026-08-05.
 - Pulumi Docker Build provider `0.0.22`, verified as the latest GitHub release
   on 2026-08-05.
+- Google SDK packages start at `0.4.0`; the optional PubSub runtime uses the
+  separately distributed `pvzig/google-cloud-swift` package starting at `0.1.0`.
+
+## Runtime integration
+
+`CloudSDK` stays dependency-free. It exposes validated resource bindings and an
+explicit `ResourceEnvironment` snapshot for checked startup configuration.
+Build and deploy write resource accessors as a consumer-owned build input.
+A SwiftPM build tool plugin compiles them into CloudSDK for local and remote
+package dependencies. Invalid or colliding generated identifiers are reported
+before compilation, and names beginning with a digit gain an underscore.
+Subscription and secret links include canonical IDs and the resource project.
+Topic/queue IDs and cycle-avoiding dependency rules remain authoritative.
+
+Optional `PubSubRuntime`, `StorageRuntime`, `TasksRuntime`, `SecretsRuntime`, and
+`RunRuntime` products adapt bindings to caller-owned clients using only public
+SDK APIs. They preserve native requests, response models, deadlines, payloads,
+preconditions, task IDs, secret versions and client lifecycle. PubSub builders
+retain their original connection/shutdown ownership. Runtime requests never
+create a second infrastructure or IAM owner.
+
+The standalone `gcp` executable lists Cloud Run services, reads job conditions,
+and explicitly starts job executions with optional polling and terminal task
+counts/conditions. Service listing follows all pages and rejects unreachable
+regions rather than presenting partial inventory. It uses ADC and an
+optional quota project without preparing a Pulumi stack. Cancellation of a local
+wait does not cancel a remote execution. Uncertain starts are not replayed by
+the command. Other operational surfaces remain available through injected SDK
+clients rather than a generic deployment escape hatch.
 
 ## AWS-to-GCP coverage
 
@@ -214,26 +282,20 @@ equivalent.
 
 ## Validation
 
-- The branch-review fixes add regressions for the real gcloud unmatched-object
-  diagnostic, failure propagation, Cloud SQL primary/replica editions, MySQL
-  IAM identities, serverless timeout omission, and provider-generated API
-  Gateway revisions with unresolved backend outputs.
-- Formatted all changed Swift sources with `swift-format`.
-- Built all package products with the Swift 6.3 release toolchain.
-- Ran the complete test suite with Swift 6.3.3: 92 tests in 19 suites passed,
-  including fail-closed home state, provider scoping, Pulumi interpolation,
-  deployment ordering, edge ingress and DNS, schema-shape, duration, Cloud SQL,
-  Pub/Sub, and Spanner regressions.
-- Encoded a production deployment fixture containing more than 90 resources
-  and verified that every Pulumi logical name is unique.
-- Checked 92 GCP resource input shapes from the rebuilt fixture against the
-  pinned `9.33.0` provider schema, including required and nested properties.
-  Schema checks do not resolve Outputs or validate live Google API behavior.
-- Exercised GCS home bootstrap and JSON round trips through an injected,
-  in-memory `gcloud` command boundary; no live cloud calls were made.
-- Ran `git diff --check` and inspected the final worktree.
-- Reviewed every GCP component example in the README against its public Swift
-  initializer and the complete deployment-graph fixture.
+Format touched Swift files with the configured formatter. Run the full SwiftPM
+suite for provider, runtime, Home, or shared infrastructure changes. SDK adapters
+use protocol mocks; Home coverage distinguishes initial absence from body,
+checksum, decode, permission, and cancellation failures and exercises creation
+races. Binding tests cover canonical resource projects and dependency cycles.
+
+Check generated Pulumi resource shapes against the pinned provider schema when
+adding resource properties. Schema validation and mocked SDK calls do not prove
+live Google API behavior. Validate the standalone operations command with help
+and argument parsing before making explicitly requested cloud calls.
+
+Build deployment binaries with `--build-system native` because the generated
+Dockerfiles consume `.build/<triple>/release`. Finish with `git diff --check`.
+No live cloud operation is required by the local test suite.
 
 ## Status
 

@@ -6,8 +6,8 @@ extension Provider {
     ) -> Self {
         return .init(
             plugin: .fastly,
-            configuration: [
-                "apiKey": apiKey
+            settings: [
+                "apiKey": .secret(apiKey)
             ],
             dependencies: []
         )
@@ -27,7 +27,7 @@ extension Fastly {
                 name: name,
                 type: "pulumi:providers:fastly",
                 properties: [
-                    "apiKey": apiKey
+                    "apiKey": context.store.projectSecret(apiKey, owner: "fastly:\(name)", property: "apiKey")
                 ],
                 options: nil,
                 context: context

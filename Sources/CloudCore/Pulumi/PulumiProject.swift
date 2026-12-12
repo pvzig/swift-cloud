@@ -65,6 +65,7 @@ extension Pulumi {
         public struct ConfigValue: Encodable {
             public var type: String
             public var `default`: String?
+            public var secret: Bool?
         }
 
         public typealias Resources = [String: Resource]

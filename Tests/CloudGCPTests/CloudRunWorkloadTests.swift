@@ -39,7 +39,7 @@ struct CloudRunWorkloadTests {
         #expect(execution["parallelism"] as? Int == 4)
         let template = try #require(execution["template"] as? [String: Any])
         #expect(template["serviceAccount"] as? String == "${testing-job-runner-service-account.email}")
-        #expect(template["timeout"] as? String == "900.5s")
+        #expect(template["timeout"] as? String == "900.500s")
         let containers = try #require(template["containers"] as? [[String: Any]])
         let container = try #require(containers.first)
         #expect(container["commands"] as? [String] == ["./processor"])

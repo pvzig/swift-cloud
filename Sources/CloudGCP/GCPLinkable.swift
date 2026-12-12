@@ -5,13 +5,18 @@ import CloudCore
 /// Google IAM is resource- and role-oriented, so GCP links create native IAM
 /// members rather than translating through Swift Cloud's AWS inline-policy
 /// representation.
-public protocol GCPLinkable: Linkable {
+public protocol GCPLinkable: LinkMetadataProvider {
     /// Creates or returns the IAM resources that authorize `serviceAccount`.
     func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider]
 
-    /// Whether the consuming workload may depend on the access grants without
-    /// forming a cycle through this resource.
-    var ordersConsumerAfterAccessGrants: Bool { get }
+    /// Whether `consumer` may depend on the access grants without forming a
+    /// cycle through this resource.
+    ///
+    /// Grants reference this resource, so a consumer that this resource itself
+    /// depends on, such as the Cloud Run service a queue delivers to, must not
+    /// wait for them. Other consumers do, so they never start before they are
+    /// authorized.
+    func ordersConsumerAfterAccessGrants(_ consumer: Resource) -> Bool
 }
 
 public protocol GCPRoleProvider: EnvironmentProvider {
@@ -21,24 +26,23 @@ public protocol GCPRoleProvider: EnvironmentProvider {
 }
 
 extension GCPLinkable {
-    public var ordersConsumerAfterAccessGrants: Bool {
+    public func ordersConsumerAfterAccessGrants(_ consumer: Resource) -> Bool {
         true
     }
 }
 
 extension GCPRoleProvider {
-    public var gcpResource: Resource? {
-        nil
-    }
+    public var gcpContext: Context { gcpResource.context }
 
     @discardableResult
     public func link(_ linkable: any GCPLinkable) -> Self {
+        let store = gcpResource.context.store
         let grants = linkable.accessGrants(to: gcpServiceAccount)
-        if linkable.ordersConsumerAfterAccessGrants {
-            gcpContext.store.addDependencies(grants, to: gcpResource)
+        if linkable.ordersConsumerAfterAccessGrants(gcpResource) {
+            store.addDependencies(grants, to: gcpResource)
         }
         environment.merge(linkable.environmentVariables)
-        gcpContext.store.track(linkable)
+        store.track(linkable)
         return self
     }
 

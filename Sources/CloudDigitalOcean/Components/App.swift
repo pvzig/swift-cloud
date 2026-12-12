@@ -39,7 +39,13 @@ extension DigitalOcean {
 
             let repository = tokenize(context.stage, name)
 
-            let digitalOceanToken = context.project.digitalOceanToken()
+            let digitalOceanProvider = options?.provider as? DigitalOcean.Provider
+            let digitalOceanToken =
+                digitalOceanProvider?.tokenReference
+                ?? context.store.projectSecret(
+                    context.project.digitalOceanToken(options: options),
+                    owner: "digitalocean-registry", property: "token"
+                )
 
             let image = Resource(
                 name: tokenize(context.stage, name, "repo"),
@@ -58,7 +64,7 @@ extension DigitalOcean {
                         ]
                     ],
                 ],
-                options: options,
+                options: options?.provider(nil),
                 context: context
             )
 

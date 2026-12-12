@@ -45,6 +45,7 @@ extension GCP {
             vpcEgress: VPCEgress = .privateRangesOnly,
             environment: [String: any Input<String>] = [:],
             secretEnvironment: [SecretEnvironmentVariable] = [],
+            command: [String] = [],
             arguments: [String] = [],
             applicationDependencies: [String] = [],
             applicationVolumeMounts: [VolumeMount] = [],
@@ -68,7 +69,8 @@ extension GCP {
                 scaling.minimumInstances <= scaling.maximumInstances,
                 "minimumInstances must not exceed maximumInstances"
             )
-            Self.validateSecretEnvironment(secretEnvironment)
+            Self.validateEnvironment(environment, secrets: secretEnvironment)
+            let region = Self.resolvedRegion(location, vpc: vpc, options: options, context: context)
 
             self.serviceAccount = serviceAccount
             self.environment = Environment(environment, shape: .nameValueList, context: context)
@@ -85,14 +87,15 @@ extension GCP {
                 environment: AnyEncodable(
                     CloudRunEnvironment(
                         environment: self.environment,
-                        secrets: secretEnvironment
+                        secrets: secretEnvironment,
+                        context: context
                     )
                 ),
+                command: command,
                 arguments: arguments,
                 dependencies: applicationDependencies,
                 volumeMounts: applicationVolumeMounts,
-                startupProbe: nil,
-                livenessProbe: nil
+                context: context
             )
 
             let serviceName = tokenize(context.gcpStage, name, maxLength: 49)
@@ -100,9 +103,9 @@ extension GCP {
                 name: name,
                 type: "gcp:cloudrunv2:Service",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": serviceName,
-                    "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
+                    "location": region.rawValue,
                     "ingress": ingress.rawValue,
                     "deletionProtection": deletionProtection,
                     "template": [
@@ -113,7 +116,7 @@ extension GCP {
                             "minInstanceCount": scaling.minimumInstances,
                             "maxInstanceCount": scaling.maximumInstances,
                         ],
-                        "containers": [applicationContainer] + sidecars.map(\.properties),
+                        "containers": [applicationContainer] + sidecars.map { $0.properties(context: context) },
                         "volumes": volumes.map(\.properties),
                         "vpcAccess": Self.vpcAccessProperties(vpc, egress: vpcEgress),
                     ],
@@ -316,7 +319,7 @@ extension GCP.CloudRunService {
             livenessProbe: Probe? = nil
         ) {
             GCP.CloudRunService.validateResourceLimits(cpu: cpu, memory: memory)
-            GCP.CloudRunService.validateSecretEnvironment(secretEnvironment)
+            GCP.CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
 
             self.name = name
             self.image = image
@@ -332,7 +335,7 @@ extension GCP.CloudRunService {
             self.livenessProbe = livenessProbe
         }
 
-        fileprivate var properties: AnyEncodable {
+        fileprivate func properties(context: Context) -> AnyEncodable {
             GCP.CloudRunService.containerProperties(
                 name: name,
                 image: image,
@@ -344,13 +347,16 @@ extension GCP.CloudRunService {
                 environment: GCP.CloudRunService.environmentProperties(
                     environment,
                     secrets: secretEnvironment,
-                    keysAreNormalized: false
+                    keysAreNormalized: false,
+                    context: context
                 ),
+                command: [],
                 arguments: arguments,
                 dependencies: dependencies,
                 volumeMounts: volumeMounts,
                 startupProbe: startupProbe,
-                livenessProbe: livenessProbe
+                livenessProbe: livenessProbe,
+                context: context
             )
         }
     }
@@ -379,13 +385,13 @@ extension GCP.CloudRunService {
             name: "\(service.chosenName)-invoker-\(bindingName)",
             type: "gcp:cloudrunv2:ServiceIamMember",
             properties: [
-                "project": service.context.gcpProjectID,
+                "project": service.gcpProjectID,
                 "location": service.output.keyPath("location"),
                 "name": service.name,
                 "role": GCP.IAMRole.runInvoker.rawValue,
                 "member": member,
             ],
-            options: service.options,
+            options: GCP.derivedOptions(service.options),
             context: service.context
         )
         return self
@@ -393,44 +399,85 @@ extension GCP.CloudRunService {
 }
 
 extension GCP.CloudRunService {
-    private static func containerProperties(
+    /// One container in any Cloud Run workload shape.
+    ///
+    /// `cpuAllocation` applies only to services; jobs and worker pools have no
+    /// request-driven CPU throttling and omit it.
+    static func containerProperties(
         name: String,
         image: any Input<String>,
-        port: Int?,
-        containerProtocol: ContainerProtocol,
+        port: Int? = nil,
+        containerProtocol: ContainerProtocol = .http1,
         cpu: Int,
         memory: String,
-        cpuAllocation: CPUAllocation,
+        cpuAllocation: CPUAllocation? = nil,
         environment: AnyEncodable,
+        command: [String],
         arguments: [String],
-        dependencies: [String],
+        dependencies: [String] = [],
         volumeMounts: [VolumeMount],
-        startupProbe: Probe?,
-        livenessProbe: Probe?
+        startupProbe: Probe? = nil,
+        livenessProbe: Probe? = nil,
+        context: Context
     ) -> AnyEncodable {
-        return [
-            "name": name,
-            "image": image,
-            "args": arguments,
-            "dependsOns": dependencies,
-            "ports": port.map {
-                [
-                    "name": containerProtocol.rawValue,
-                    "containerPort": $0,
-                ]
-            },
-            "resources": [
-                "cpuIdle": cpuAllocation.isIdleBetweenRequests,
-                "limits": [
-                    "cpu": "\(cpu)",
-                    "memory": memory,
-                ],
-            ],
-            "envs": environment,
-            "volumeMounts": volumeMounts.map(\.properties),
-            "startupProbe": startupProbe?.properties,
-            "livenessProbe": livenessProbe?.properties,
+        // Job and worker pool containers lack some service-only fields, such as
+        // ports and liveness probes, so only fields with values are emitted.
+        var resources: [String: AnyEncodable] = [
+            "limits": [
+                "cpu": "\(cpu)",
+                "memory": memory,
+            ]
         ]
+        if let cpuAllocation {
+            resources["cpuIdle"] = AnyEncodable(cpuAllocation.isIdleBetweenRequests)
+        }
+        var container: [String: AnyEncodable] = [
+            "name": AnyEncodable(name),
+            "image": AnyEncodable(image),
+            "args": AnyEncodable(GCP.literal(arguments, context: context)),
+            "resources": AnyEncodable(resources),
+            "envs": environment,
+            "volumeMounts": AnyEncodable(volumeMounts.map(\.properties)),
+        ]
+        if command.isEmpty == false {
+            container["commands"] = AnyEncodable(GCP.literal(command, context: context))
+        }
+        if dependencies.isEmpty == false {
+            container["dependsOns"] = AnyEncodable(dependencies)
+        }
+        if let port {
+            container["ports"] = [
+                "name": containerProtocol.rawValue,
+                "containerPort": port,
+            ]
+        }
+        if let startupProbe {
+            container["startupProbe"] = startupProbe.properties
+        }
+        if let livenessProbe {
+            container["livenessProbe"] = livenessProbe.properties
+        }
+        return AnyEncodable(container)
+    }
+
+    /// The region for a Cloud Run workload.
+    ///
+    /// Direct VPC egress only attaches to a subnet in the workload's own region,
+    /// so a workload with a VPC runs in the VPC's region.
+    static func resolvedRegion(
+        _ location: GCP.Region?,
+        vpc: GCP.VPC?,
+        options: Resource.Options?,
+        context: Context
+    ) -> GCP.Region {
+        guard let vpc else {
+            return GCP.resolvedRegion(location, options: options, context: context)
+        }
+        precondition(
+            location == nil || location == vpc.location,
+            "Cloud Run workloads with Direct VPC egress must run in the VPC's region (\(vpc.location.rawValue))"
+        )
+        return vpc.location
     }
 
     /// The `vpcAccess` block, shared by every Cloud Run workload shape.
@@ -453,7 +500,8 @@ extension GCP.CloudRunService {
     static func environmentProperties(
         _ environment: [String: any Input<String>],
         secrets: [SecretEnvironmentVariable],
-        keysAreNormalized: Bool = true
+        keysAreNormalized: Bool = true,
+        context: Context
     ) -> AnyEncodable {
         // Literal keys and secret names normalize through the same tokenizer, so
         // distinct inputs can land on one name. Cloud Run rejects duplicate env
@@ -471,69 +519,91 @@ extension GCP.CloudRunService {
             }
             .sorted { $0.name < $1.name }
             .filter { claimedNames.insert($0.name).inserted }
-            .map { AnyEncodable(["name": $0.name, "value": $0.value]) }
+            .map { AnyEncodable(["name": $0.name, "value": GCP.literal($0.value, context: context)]) }
         return AnyEncodable(literalEnvironment + secrets.map(\.properties))
     }
 
-    static func validateSecretEnvironment(_ secrets: [SecretEnvironmentVariable]) {
-        let names = secrets.map { Environment.key(from: $0.name) }
+    /// Rejects environment keys that normalize to the same variable name, which
+    /// would otherwise leave the winner up to dictionary ordering.
+    static func validateEnvironment(
+        _ environment: [String: any Input<String>],
+        secrets: [SecretEnvironmentVariable]
+    ) {
+        let secretNames = secrets.map { Environment.key(from: $0.name) }
         precondition(
-            Set(names).count == names.count,
+            Set(secretNames).count == secretNames.count,
             "secretEnvironment names must be unique after normalization"
         )
+        var keysByName: [String: String] = [:]
+        for key in environment.keys.sorted() {
+            let name = Environment.key(from: key)
+            if let existing = keysByName[name] {
+                preconditionFailure(
+                    "environment keys \"\(existing)\" and \"\(key)\" both become \(name)"
+                )
+            }
+            keysByName[name] = key
+        }
     }
 
     static func validateResourceLimits(cpu: Int, memory: String) {
         precondition([1, 2, 4, 6, 8].contains(cpu), "cpu must be one of 1, 2, 4, 6, or 8")
-        let minimumMemoryMiB: Int =
+        let minimumMemoryMiB: Double =
             switch cpu {
-            case 1: 128
-            case 2: 512
+            case 1, 2: 128
             case 4: 2_048
             case 6, 8: 4_096
             default: preconditionFailure("unsupported Cloud Run CPU limit")
             }
         guard let memoryMiB = memoryMiB(memory) else {
-            preconditionFailure("memory must use a whole-number Ki, Mi, Gi, or Ti quantity")
+            preconditionFailure(
+                "memory must be a positive quantity such as 512Mi, 1Gi, 0.5Gi, or 1G"
+            )
         }
         precondition(
             memoryMiB >= minimumMemoryMiB,
-            "\(cpu) Cloud Run CPUs require at least \(minimumMemoryMiB)Mi of memory"
+            "\(cpu) Cloud Run CPUs require at least \(Int(minimumMemoryMiB))Mi of memory"
         )
     }
 
-    private static func memoryMiB(_ quantity: String) -> Int? {
-        let units: [(suffix: String, multiplier: Int)] = [
-            ("Ti", 1_048_576),
-            ("Gi", 1_024),
-            ("Mi", 1),
-            ("Ki", 0),
+    /// Parses a Kubernetes-style quantity, which Cloud Run accepts with binary
+    /// (`Ki`, `Mi`, `Gi`, `Ti`) or decimal (`k`, `M`, `G`, `T`) suffixes and a
+    /// fractional value.
+    static func memoryMiB(_ quantity: String) -> Double? {
+        let mebibyte = 1_048_576.0
+        let units: [(suffix: String, bytes: Double)] = [
+            ("Ki", 1_024),
+            ("Mi", mebibyte),
+            ("Gi", mebibyte * 1_024),
+            ("Ti", mebibyte * 1_048_576),
+            ("k", 1e3),
+            ("M", 1e6),
+            ("G", 1e9),
+            ("T", 1e12),
         ]
         guard let unit = units.first(where: { quantity.hasSuffix($0.suffix) }) else {
             return nil
         }
-        guard let value = Int(quantity.dropLast(unit.suffix.count)), value > 0 else {
+        let number = quantity.dropLast(unit.suffix.count)
+        guard number.allSatisfy({ $0.isNumber || $0 == "." }),
+            let value = Double(number), value > 0, value.isFinite
+        else {
             return nil
         }
-        if unit.suffix == "Ki" {
-            return value / 1_024
-        }
-        let result = value.multipliedReportingOverflow(by: unit.multiplier)
-        guard result.overflow == false else {
-            return nil
-        }
-        return result.partialValue
+        return value * unit.bytes / mebibyte
     }
 }
 
 struct CloudRunEnvironment: Encodable, Sendable {
     let environment: Environment
     let secrets: [GCP.CloudRunService.SecretEnvironmentVariable]
+    let context: Context
 
     func encode(to encoder: Encoder) throws {
         try GCP.CloudRunService.environmentProperties(
             environment.values,
-            secrets: secrets
+            secrets: secrets,
+            context: context
         ).encode(to: encoder)
     }
 }
@@ -550,7 +620,4 @@ extension GCP.CloudRunService: EnvironmentProvider, GCPRoleProvider {
         return serviceAccount
     }
 
-    public var gcpContext: Context {
-        service.context
-    }
 }

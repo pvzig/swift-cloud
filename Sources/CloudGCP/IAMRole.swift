@@ -23,6 +23,7 @@ extension GCP.IAMRole {
     public static let pubSubPublisher: Self = "roles/pubsub.publisher"
     public static let pubSubSubscriber: Self = "roles/pubsub.subscriber"
     public static let runInvoker: Self = "roles/run.invoker"
+    public static let runJobsExecutorWithOverrides: Self = "roles/run.jobsExecutorWithOverrides"
     public static let secretAccessor: Self = "roles/secretmanager.secretAccessor"
     public static let serviceAccountTokenCreator: Self = "roles/iam.serviceAccountTokenCreator"
     public static let serviceController: Self = "roles/servicemanagement.serviceController"

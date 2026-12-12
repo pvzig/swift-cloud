@@ -1,151 +1,159 @@
-import Foundation
+import Synchronization
 
-public final class Store: @unchecked Sendable {
-    public typealias Operation = (Context) async throws -> Void
+/// Synchronous graph registration shared by the tasks building one project.
+public final class Store: Sendable {
+    public typealias Operation = @Sendable (Context) async throws -> Void
 
-    private let queue = DispatchQueue(label: "com.swift.cloud.store")
-
-    private var _resources: [Resource] = []
-    var resources: [Resource] {
-        get { queue.sync { _resources } }
-        set { queue.sync { _resources = newValue } }
+    private struct State: Sendable {
+        var resources: [String: Resource] = [:]
+        var resourceOrder: [String] = []
+        var sharedScopes: [String: String] = [:]
+        var options: [String: Resource.Options] = [:]
+        var variables: [any VariableProvider] = []
+        var builds: [Operation] = []
+        var buildKeys: Set<String> = []
+        var preparations: [Operation] = []
+        var environments: [Environment] = []
+        var projectSecrets: [String: String] = [:]
+        var outputs: [String: Output<String>] = [:]
+        var links: [String: LinkProperties] = [:]
     }
 
-    private var _variables: [any VariableProvider] = []
-    var variables: [any VariableProvider] {
-        get { queue.sync { _variables } }
-        set { queue.sync { _variables = newValue } }
+    private let state = Mutex(State())
+
+    var resources: [Resource] { state.withLock { state in state.resourceOrder.compactMap { state.resources[$0] } } }
+    var variables: [any VariableProvider] { state.withLock { $0.variables } }
+    var builds: [Operation] { state.withLock { $0.builds } }
+    var preparations: [Operation] { state.withLock { $0.preparations } }
+    var environments: [Environment] { state.withLock { $0.environments } }
+    var outputs: [String: Output<String>] { state.withLock { $0.outputs } }
+    var links: [String: LinkProperties] { state.withLock { $0.links } }
+
+    var projectSecrets: [String: String] { state.withLock { $0.projectSecrets } }
+
+    var projectSecretDefinitions: Pulumi.Project.Config? {
+        let values = projectSecrets
+        return values.isEmpty ? nil : values.mapValues { _ in .init(type: "string", secret: true) }
     }
 
-    private var _builds: [Operation] = []
-    var builds: [Operation] {
-        get { queue.sync { _builds } }
-        set { queue.sync { _builds = newValue } }
+    /// Registers a credential for encrypted stack configuration and returns its
+    /// Pulumi YAML reference. The key is stable across credential rotations.
+    public func projectSecret(_ value: String?, owner: String, property: String) -> String? {
+        guard let value, !value.isEmpty else { return value }
+        let key = "swiftCloudSecret_\(digest(owner, property, length: 32))"
+        state.withLock { $0.projectSecrets[key] = value }
+        return "${\(key)}"
     }
 
-    private var _environments: [Environment] = []
-    var environments: [Environment] {
-        get { queue.sync { _environments } }
-        set { queue.sync { _environments = newValue } }
+    /// Snapshot the registry before rendering because each resource reads its
+    /// merged options from this store.
+    func pulumiResources() -> Pulumi.Project.Resources {
+        let resources = state.withLock { $0.resources }
+        return resources.mapValues(\.pulumiDefinition)
     }
 
-    private var _outputs: [String: Output<String>] = [:]
-    var outputs: [String: Output<String>] {
-        get { queue.sync { _outputs } }
-        set { queue.sync { _outputs = newValue } }
-    }
-
-    private var _links: [String: LinkProperties] = [:]
-    var links: [String: LinkProperties] {
-        get { queue.sync { _links } }
-        set { queue.sync { _links = newValue } }
-    }
-
-    private struct ResourceKey: Hashable {
-        let type: String
-        let chosenName: String
-    }
-
-    private var additionalDependencies: [ResourceKey: [any ResourceProvider]] = [:]
-    private var optionOverrides: [ResourceKey: Resource.Options] = [:]
-}
-
-extension Store {
-    /// Returns the tracked resource with the given provider type and chosen logical name.
+    /// Looks up a declaration by its original name, including custom name limits.
     public func resource(type: String, chosenName: String) -> Resource? {
-        resources.last {
-            $0.type == type && $0.chosenName == chosenName
-        }
+        state.withLock { $0.resources.values.first { $0.type == type && $0.chosenName == chosenName } }
     }
 
     public func track(_ resource: Resource) {
-        resources.append(resource)
+        _ = register(resource, sharedScope: nil)
     }
 
-    /// Adds render-time deployment-order dependencies to a tracked resource.
-    ///
-    /// Keeping the edge in the store means both the originally returned value and
-    /// the tracked copy render the same dependency set.
-    public func addDependencies(
-        _ dependencies: [any ResourceProvider],
-        to resource: Resource
-    ) {
-        guard dependencies.isEmpty == false else {
-            return
-        }
-        queue.sync {
-            guard
-                _resources.contains(where: {
-                    $0.type == resource.type && $0.chosenName == resource.chosenName
-                })
-            else {
-                preconditionFailure("cannot add dependencies to an untracked resource")
+    /// Ordinary resources have one owner. Only explicit shared declarations with the
+    /// same scope, type and chosen name can contribute to an existing logical name.
+    func register(_ resource: Resource, sharedScope: String?) -> Resource {
+        let name = resource.internalName
+        return state.withLock { state in
+            if let existing = state.resources[name] {
+                guard let sharedScope, state.sharedScopes[name] == sharedScope,
+                    existing.chosenName == resource.chosenName, existing.type == resource.type,
+                    existing.existingId == resource.existingId
+                else {
+                    preconditionFailure(
+                        "Resources '\(existing.chosenName)' (\(existing.type)) and '\(resource.chosenName)' (\(resource.type)) both declare '\(name)'. Give them distinct logical names."
+                    )
+                }
+
+                var merged = state.options[name] ?? existing.options ?? .init()
+                let dependencies = (resource.options?.dependsOn ?? []) + (resource.dependsOn ?? [])
+                if !dependencies.isEmpty {
+                    merged.dependsOn = (merged.dependsOn ?? []) + dependencies
+                }
+                if let protect = resource.options?.protect {
+                    merged.protect = merged.protect == true || protect
+                }
+                if !dependencies.isEmpty || resource.options?.protect != nil {
+                    state.options[name] = merged
+                }
+                return existing
             }
-            let key = ResourceKey(type: resource.type, chosenName: resource.chosenName)
-            additionalDependencies[key, default: []].append(contentsOf: dependencies)
+            state.resourceOrder.append(name)
+            state.resources[name] = resource
+            state.sharedScopes[name] = sharedScope
+            return resource
         }
     }
 
-    /// Merges options supplied by a later owner of the same logical resource.
+    public func addDependencies(_ dependencies: [any ResourceProvider], to resource: Resource) {
+        guard !dependencies.isEmpty else { return }
+        mergeOptions(.dependsOn(dependencies), into: resource)
+    }
+
     public func mergeOptions(_ options: Resource.Options?, into resource: Resource) {
-        guard let options else {
-            return
-        }
-        queue.sync {
-            let key = ResourceKey(type: resource.type, chosenName: resource.chosenName)
-            var merged = optionOverrides[key] ?? resource.options ?? .init()
+        guard let options else { return }
+        state.withLock { state in
+            let name = resource.internalName
+            precondition(state.resources[name] != nil && resource.context.store === self, "untracked resource")
+            var merged = state.options[name] ?? resource.options ?? .init()
             merged.dependsOn = (merged.dependsOn ?? []) + (options.dependsOn ?? [])
-            merged.protect =
-                (merged.protect == true || options.protect == true)
-                ? true
-                : options.protect ?? merged.protect
+            if let protect = options.protect { merged.protect = merged.protect == true || protect }
             if let provider = options.provider {
                 if let existingProvider = merged.provider {
                     precondition(
                         existingProvider.output.description == provider.output.description,
-                        "one logical resource cannot use two providers"
-                    )
-                } else {
-                    merged.provider = provider
+                        "one logical resource cannot use two providers")
                 }
+                merged.provider = provider
             }
-            optionOverrides[key] = merged
+            state.options[name] = merged
         }
     }
 
     func renderOptions(for resource: Resource) -> Resource.Options? {
-        queue.sync {
-            let key = ResourceKey(type: resource.type, chosenName: resource.chosenName)
-            let options = optionOverrides[key] ?? resource.options
-            let dependencies = additionalDependencies[key] ?? []
-            guard dependencies.isEmpty == false else {
-                return options
-            }
-            var merged = options ?? .init()
-            merged.dependsOn = (merged.dependsOn ?? []) + dependencies
-            return merged
-        }
+        state.withLock { $0.options[resource.internalName] ?? resource.options }
     }
 
     public func track(_ variable: any VariableProvider) {
-        variables.append(variable)
+        state.withLock { $0.variables.append(variable) }
     }
 
-    public func track(_ link: any Linkable) {
-        if let properties = link.properties {
-            links["\(properties.type):\(properties.name)"] = properties
-        }
+    public func track(_ link: any LinkMetadataProvider) {
+        guard let properties = link.properties else { return }
+        let key = "\(properties.type):\(properties.name)"
+        state.withLock { $0.links[key] = properties }
     }
 
     public func track(_ environment: Environment) {
-        environments.append(environment)
+        state.withLock { $0.environments.append(environment) }
     }
 
     public func setOutput(_ output: String, value: Output<String>) {
-        outputs[output] = value
+        state.withLock { $0.outputs[output] = value }
     }
 
     public func build(_ operation: @escaping Operation) {
-        builds.append(operation)
+        state.withLock { $0.builds.append(operation) }
+    }
+
+    public func build(key: String, _ operation: @escaping Operation) {
+        state.withLock {
+            if $0.buildKeys.insert(key).inserted { $0.builds.append(operation) }
+        }
+    }
+
+    public func prepare(_ operation: @escaping Operation) {
+        state.withLock { $0.preparations.append(operation) }
     }
 }

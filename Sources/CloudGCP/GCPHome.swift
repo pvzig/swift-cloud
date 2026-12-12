@@ -1,74 +1,91 @@
-import CloudCore
 import Foundation
+import CloudCore
+import GoogleCloudStorage
+import GoogleGax
 
 extension GCP {
     /// Persists Swift Cloud passphrases and local Pulumi snapshots in Cloud Storage.
     ///
-    /// The implementation uses the authenticated `gcloud storage` CLI through
-    /// Swift Cloud's existing subprocess boundary. It does not retain mutable
-    /// process state and is safe to use across asynchronous command lifetimes.
+    /// The default clients use Application Default Credentials. They are created
+    /// on first use and reused for this home's lifetime. Bucket names, object
+    /// paths, and JSON payloads remain compatible with existing GCS homes.
     public struct Home: HomeProvider {
-        typealias Command = @Sendable ([String]) async throws -> (stdout: String, stderr: String)
-
         private let projectID: String
         private let location: Region
-        private let runCommand: Command
+        private let storage: HomeStorage
 
-        public init(projectID: String, location: Region = .usCentral1) {
-            self.init(projectID: projectID, location: location) { arguments in
-                try await shellOut(to: .name("gcloud"), arguments: arguments)
-            }
-        }
-
-        init(
+        /// `clientOptions` applies to both object and bucket requests. Configure
+        /// credentials and a quota project here when ADC defaults do not apply.
+        public init(
             projectID: String,
-            location: Region,
-            runCommand: @escaping Command
+            location: Region = .usCentral1,
+            clientOptions: ClientOptions = .init()
         ) {
             self.projectID = projectID
             self.location = location
-            self.runCommand = runCommand
+            self.storage = HomeStorage(clientOptions: clientOptions)
+        }
+
+        /// Supplies configured SDK clients, including credentials, endpoints, or
+        /// protocol implementations for tests. Neither client performs I/O here.
+        public init(
+            projectID: String,
+            location: Region = .usCentral1,
+            storageClient: any StorageProtocol,
+            controlClient: any StorageControlProtocol
+        ) {
+            self.projectID = projectID
+            self.location = location
+            self.storage = HomeStorage(storageClient: storageClient, controlClient: controlClient)
         }
 
         public func bootstrap(with context: Context) async throws {
+            if try await storage.projectOwnsBucket(bucketName, projectID: projectID) {
+                return
+            }
             do {
-                _ = try await runCommand([
-                    "storage", "buckets", "describe", storageURL,
-                    "--project", projectID,
-                ])
-            } catch let ShellError.terminated(_, stderr)
-                where stderr.localizedCaseInsensitiveContains("not found")
-                || stderr.localizedCaseInsensitiveContains("404")
-            {
-                do {
-                    _ = try await runCommand([
-                        "--quiet", "storage", "buckets", "create", storageURL,
-                        "--project", projectID,
-                        "--location", location.rawValue,
-                        "--uniform-bucket-level-access",
-                        "--public-access-prevention",
-                    ])
-                } catch let ShellError.terminated(_, createError)
-                    where createError.localizedCaseInsensitiveContains("already exists")
-                    || createError.localizedCaseInsensitiveContains("409")
-                {
-                    // Another bootstrap may have won the create race. Describing
-                    // the bucket proves this identity can access the winner.
-                    _ = try await runCommand([
-                        "storage", "buckets", "describe", storageURL,
-                        "--project", projectID,
-                    ])
+                try await storage.createBucket(bucketName, projectID: projectID, location: location.rawValue)
+            } catch {
+                try HomeStorage.propagateCancellation(error)
+                // An ambiguous create or a concurrent winner is safe only when
+                // listing the configured project proves ownership of this name.
+                guard try await storage.projectOwnsBucket(bucketName, projectID: projectID) else {
+                    throw Error.homeBucketUnavailable(bucket: bucketName, projectID: projectID, underlying: error)
                 }
             }
         }
 
-        public func isItemNotFoundError(_ error: any Error) -> Bool {
-            guard case ShellError.terminated(_, let stderr) = error else {
-                return false
+        public func passphrase(with context: Context) async throws -> String {
+            let fileName = "passphrase"
+            do {
+                let passphrase: HomeProviderPassphrase = try await getItem(fileName: fileName, with: context)
+                return passphrase.password
+            } catch let error where isItemNotFoundError(error) {
+                let passphrase = try HomeProviderPassphrase.generate()
+                do {
+                    try await putItem(passphrase, fileName: fileName, with: context, ifAbsent: true)
+                    return passphrase.password
+                } catch {
+                    try HomeStorage.propagateCancellation(error)
+                    // Read back the winner after a conflict or an upload whose
+                    // response was lost. Never overwrite an existing passphrase.
+                    do {
+                        let existing: HomeProviderPassphrase = try await getItem(fileName: fileName, with: context)
+                        return existing.password
+                    } catch let readError where isItemNotFoundError(readError) {
+                        // Nothing was stored, so the write itself failed. Report
+                        // that failure rather than the missing item it left behind.
+                        throw error
+                    }
+                }
             }
-            return stderr.localizedCaseInsensitiveContains("not found")
-                || stderr.localizedCaseInsensitiveContains("404")
-                || stderr.localizedCaseInsensitiveContains("The following URLs matched no objects or files:")
+        }
+
+        public func isItemNotFoundError(_ error: any Swift.Error) -> Bool {
+            if case Error.itemNotFound = error {
+                return true
+            }
+            return false
         }
 
         public func putItem<T: HomeProviderItem>(
@@ -76,53 +93,58 @@ extension GCP {
             fileName: String,
             with context: Context
         ) async throws {
-            let temporaryFile = try temporaryFileURL(fileName: fileName)
-            defer { try? FileManager.default.removeItem(at: temporaryFile.deletingLastPathComponent()) }
-
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(item).write(to: temporaryFile)
-
-            _ = try await runCommand([
-                "--quiet", "storage", "cp", temporaryFile.path,
-                objectURL(fileName: fileName, context: context),
-            ])
+            try await putItem(item, fileName: fileName, with: context, ifAbsent: false)
         }
 
-        public func getItem<T: HomeProviderItem>(
+        private func putItem<T: HomeProviderItem>(
+            _ item: T,
             fileName: String,
-            with context: Context
-        ) async throws -> T {
-            let temporaryFile = try temporaryFileURL(fileName: fileName)
-            defer { try? FileManager.default.removeItem(at: temporaryFile.deletingLastPathComponent()) }
+            with context: Context,
+            ifAbsent: Bool
+        ) async throws {
+            try Task.checkCancellation()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try await storage.write(
+                encoder.encode(item),
+                bucket: bucketName,
+                object: contextualFileName(fileName, with: context),
+                ifAbsent: ifAbsent
+            )
+        }
 
-            _ = try await runCommand([
-                "--quiet", "storage", "cp",
-                objectURL(fileName: fileName, context: context),
-                temporaryFile.path,
-            ])
-            return try JSONDecoder().decode(T.self, from: Data(contentsOf: temporaryFile))
+        public func getItem<T: HomeProviderItem>(fileName: String, with context: Context) async throws -> T {
+            let data = try await storage.read(bucket: bucketName, object: contextualFileName(fileName, with: context))
+            try Task.checkCancellation()
+            return try JSONDecoder().decode(T.self, from: data)
         }
 
         private var bucketName: String {
             "swift-cloud-assets-\(tokenize(projectID))"
         }
 
-        private var storageURL: String {
-            "gs://\(bucketName)"
-        }
+    }
+}
 
-        private func objectURL(fileName: String, context: Context) -> String {
-            "\(storageURL)/\(contextualFileName(fileName, with: context))"
-        }
+extension GCP.Home {
+    public enum Error: Swift.Error, CustomStringConvertible {
+        /// Only a confirmed not-found response before an object body is read.
+        case itemNotFound(bucket: String, object: String)
+        case homeBucketUnavailable(bucket: String, projectID: String, underlying: any Swift.Error)
 
-        private func temporaryFileURL(fileName: String) throws -> URL {
-            let directory = URL.temporaryDirectory.appending(
-                path: "swift-cloud-gcp-\(UUID().uuidString)",
-                directoryHint: .isDirectory
-            )
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            return directory.appending(path: tokenize(fileName)).appendingPathExtension("json")
+        public var description: String {
+            switch self {
+            case .itemNotFound(let bucket, let object):
+                return "The Swift Cloud home item gs://\(bucket)/\(object) does not exist."
+            case .homeBucketUnavailable(let bucket, let projectID, let underlying):
+                return """
+                    The Swift Cloud home bucket gs://\(bucket) does not belong to project \
+                    \(projectID) and could not be created. The identity running Swift Cloud \
+                    needs storage.buckets.list and storage.buckets.create on \(projectID). \
+                    A name owned by another project cannot be used for this home.
+                    \(underlying)
+                    """
+            }
         }
     }
 }
@@ -130,8 +152,9 @@ extension GCP {
 extension HomeProvider where Self == GCP.Home {
     public static func gcp(
         projectID: String,
-        location: GCP.Region = .usCentral1
+        location: GCP.Region = .usCentral1,
+        clientOptions: ClientOptions = .init()
     ) -> Self {
-        .init(projectID: projectID, location: location)
+        .init(projectID: projectID, location: location, clientOptions: clientOptions)
     }
 }

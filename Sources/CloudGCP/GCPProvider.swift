@@ -8,12 +8,15 @@ extension Provider {
     ) -> Self {
         .init(
             plugin: .gcp,
-            configuration: [
-                "project": projectID,
-                "region": region.rawValue,
-                "zone": zone,
+            settings: [
+                "project": .plaintext(projectID),
+                "region": .plaintext(region.rawValue),
+                "zone": .plaintext(zone),
             ],
-            dependencies: [.dockerBuild]
+            // docker-build builds container images, random generates name suffixes
+            // for resources whose names Google reserves after deletion, and str
+            // normalizes DNS names that are only known at deployment time.
+            dependencies: [.dockerBuild, .random, .str]
         )
     }
 }
@@ -50,17 +53,13 @@ extension GCP {
             _ properties: AnyEncodable?,
             in _: Context
         ) -> AnyEncodable? {
-            if var properties = properties?.value as? [String: Any?] {
-                rewriteProject(in: &properties)
-                return AnyEncodable(properties)
+            // Dictionary literals and `[String: AnyEncodable]` values both bridge
+            // to `[String: Any?]`.
+            guard var properties = properties?.value as? [String: Any?] else {
+                return properties
             }
-            if var properties = properties?.value as? [String: AnyEncodable] {
-                var unwrapped = properties.mapValues { $0.value as Any? }
-                rewriteProject(in: &unwrapped)
-                properties = unwrapped.mapValues(AnyEncodable.init)
-                return AnyEncodable(properties)
-            }
-            return properties
+            rewriteProject(in: &properties)
+            return AnyEncodable(properties)
         }
 
         private func rewriteProject(in properties: inout [String: Any?]) {

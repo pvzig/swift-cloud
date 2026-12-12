@@ -10,12 +10,12 @@ extension Provider {
     ) -> Self {
         .init(
             plugin: .aws,
-            configuration: [
-                "accessKey": accessKey,
-                "secretKey": secretKey,
-                "token": token,
-                "profile": profile,
-                "region": region,
+            settings: [
+                "accessKey": .secret(accessKey),
+                "secretKey": .secret(secretKey),
+                "token": .secret(token),
+                "profile": .plaintext(profile),
+                "region": .plaintext(region),
             ],
             dependencies: [.awsx]
         )
@@ -39,9 +39,9 @@ extension AWS {
                 name: name,
                 type: "pulumi:providers:aws",
                 properties: [
-                    "accessKey": accessKey,
-                    "secretKey": secretKey,
-                    "token": token,
+                    "accessKey": context.store.projectSecret(accessKey, owner: "aws:\(name)", property: "accessKey"),
+                    "secretKey": context.store.projectSecret(secretKey, owner: "aws:\(name)", property: "secretKey"),
+                    "token": context.store.projectSecret(token, owner: "aws:\(name)", property: "token"),
                     "profile": profile,
                     "region": region,
                 ],

@@ -8,6 +8,9 @@ extension GCP {
             job.name
         }
 
+        /// - Parameter attemptDeadline: How long Cloud Scheduler waits for an HTTP
+        ///   target to respond. Defaults to 180 seconds. Pub/Sub targets have no
+        ///   deadline, so it must be omitted for them.
         public init(
             _ name: String,
             schedule: String,
@@ -15,33 +18,25 @@ extension GCP {
             location: Region? = nil,
             timeZone: String = "Etc/UTC",
             paused: Bool = false,
-            attemptDeadline: Duration = .seconds(180),
+            attemptDeadline: Duration? = nil,
             retry: Retry = .init(),
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            precondition(
-                (.seconds(15)...Duration.seconds(1_800)).contains(attemptDeadline),
-                "attemptDeadline must be between 15 and 1800 seconds"
-            )
-            target.validate()
+            var properties = target.properties(attemptDeadline: attemptDeadline, context: context)
             target.grantInvocation()
-
+            properties["project"] = AnyEncodable(GCP.projectID(options: options, context: context))
+            properties["region"] = AnyEncodable(
+                GCP.resolvedRegion(location, options: options, context: context).rawValue)
+            properties["name"] = AnyEncodable(tokenize(context.gcpStage, name, maxLength: 500))
+            properties["schedule"] = AnyEncodable(schedule)
+            properties["timeZone"] = AnyEncodable(timeZone)
+            properties["paused"] = AnyEncodable(paused)
+            properties["retryConfig"] = retry.properties
             job = Resource(
                 name: name,
                 type: "gcp:cloudscheduler:Job",
-                properties: [
-                    "project": context.gcpProjectID,
-                    "region": GCP.resolvedRegion(location, options: options, context: context).rawValue,
-                    "name": tokenize(context.gcpStage, name, maxLength: 500),
-                    "schedule": schedule,
-                    "timeZone": timeZone,
-                    "paused": paused,
-                    "attemptDeadline": attemptDeadline.protobufString,
-                    "httpTarget": target.httpProperties,
-                    "pubsubTarget": target.pubSubProperties,
-                    "retryConfig": retry.properties,
-                ],
+                properties: AnyEncodable(properties),
                 options: options,
                 context: context
             )
@@ -76,69 +71,83 @@ extension GCP.SchedulerJob {
             bodyBase64: String?
         )
         case pubSub(topic: GCP.Topic, dataBase64: String?, attributes: [String: String])
-        case cloudRunService(
+        /// Calls a Cloud Run service with an OIDC token for `serviceAccount`.
+        case cloudRun(
             GCP.CloudRunService,
-            path: String,
-            method: HTTPMethod,
-            serviceAccount: GCP.ServiceAccount,
-            headers: [String: String],
-            bodyBase64: String?
-        )
-        case cloudRunJobExecution(
-            GCP.CloudRunJob,
-            serviceAccount: GCP.ServiceAccount,
-            bodyBase64: String?
-        )
-
-        public static func cloudRun(
-            _ service: GCP.CloudRunService,
             path: String = "",
             method: HTTPMethod = .post,
             serviceAccount: GCP.ServiceAccount,
             headers: [String: String] = [:],
             bodyBase64: String? = nil
-        ) -> Self {
-            .cloudRunService(
-                service,
-                path: path,
-                method: method,
-                serviceAccount: serviceAccount,
-                headers: headers,
-                bodyBase64: bodyBase64
-            )
-        }
-
-        public static func cloudRunJob(
-            _ job: GCP.CloudRunJob,
+        )
+        /// Executes a Cloud Run job. A body with execution overrides requires a
+        /// stronger role, which is granted automatically.
+        case cloudRunJob(
+            GCP.CloudRunJob,
             serviceAccount: GCP.ServiceAccount,
             bodyBase64: String? = nil
-        ) -> Self {
-            .cloudRunJobExecution(job, serviceAccount: serviceAccount, bodyBase64: bodyBase64)
-        }
+        )
 
-        /// Expands the convenience destinations into the request they encode to.
-        fileprivate var resolved: Target {
+        fileprivate func properties(attemptDeadline: Duration?, context: Context) -> [String: AnyEncodable] {
+            func http(
+                uri: any Input<String>,
+                method: HTTPMethod,
+                headers: [String: String],
+                body: String?,
+                authentication: SchedulerAuthentication?
+            ) -> [String: AnyEncodable] {
+                let deadline = attemptDeadline ?? .seconds(180)
+                precondition(
+                    (.seconds(15)...Duration.seconds(1_800)).contains(deadline),
+                    "attemptDeadline must be between 15 and 1800 seconds"
+                )
+                precondition(
+                    body == nil || [.patch, .post, .put].contains(method),
+                    "HTTP bodies require PATCH, POST, or PUT"
+                )
+                var target: [String: AnyEncodable] = [
+                    "uri": AnyEncodable(uri),
+                    "httpMethod": AnyEncodable(method.rawValue),
+                    "headers": AnyEncodable(headers.mapValues { GCP.literal($0, context: context) as String }),
+                    "body": AnyEncodable(body),
+                ]
+                authentication?.addToken(to: &target)
+                return ["httpTarget": AnyEncodable(target), "attemptDeadline": AnyEncodable(deadline.protobufString)]
+            }
+
             switch self {
-            case .cloudRunService(let service, let path, let method, let serviceAccount, let headers, let body):
-                .http(
-                    uri: "\(service.url)\(path)",
-                    method: method,
-                    serviceAccount: serviceAccount,
-                    audience: service.url,
-                    headers: headers,
-                    bodyBase64: body
+            case .http(let uri, let method, let serviceAccount, let audience, let headers, let body):
+                precondition(serviceAccount != nil || audience == nil, "an OIDC audience requires a service account")
+                return http(
+                    uri: uri, method: method, headers: headers, body: body,
+                    authentication: serviceAccount.map { .oidc($0, audience: audience) })
+            case .oauthHTTP(let uri, let method, let serviceAccount, let scope, let headers, let body):
+                return http(
+                    uri: uri, method: method, headers: headers, body: body,
+                    authentication: .oauth(serviceAccount, scope: scope))
+            case .cloudRun(let service, let path, let method, let serviceAccount, let headers, let body):
+                return http(
+                    uri: "\(service.url)\(path)", method: method, headers: headers, body: body,
+                    authentication: .oidc(serviceAccount, audience: service.url)
                 )
-            case .cloudRunJobExecution(let job, let serviceAccount, let body):
-                .oauthHTTP(
-                    uri: job.runURI,
-                    method: .post,
-                    serviceAccount: serviceAccount,
-                    scope: "https://www.googleapis.com/auth/cloud-platform",
-                    headers: ["Content-Type": "application/json"],
-                    bodyBase64: body
+            case .cloudRunJob(let job, let serviceAccount, let body):
+                return http(
+                    uri: job.runURI, method: .post, headers: ["Content-Type": "application/json"], body: body,
+                    authentication: .oauth(serviceAccount, scope: "https://www.googleapis.com/auth/cloud-platform")
                 )
-            case .http, .oauthHTTP, .pubSub:
-                self
+            case .pubSub(let topic, let data, let attributes):
+                precondition(attemptDeadline == nil, "attemptDeadline applies only to HTTP targets")
+                precondition(
+                    data?.isEmpty == false || attributes.isEmpty == false,
+                    "a Pub/Sub target requires data or at least one attribute"
+                )
+                return [
+                    "pubsubTarget": [
+                        "topicName": topic.id,
+                        "data": data,
+                        "attributes": attributes.mapValues { GCP.literal($0, context: context) as String },
+                    ]
+                ]
             }
         }
 
@@ -149,85 +158,12 @@ extension GCP.SchedulerJob {
         /// an orphan IAM binding in the stack.
         fileprivate func grantInvocation() {
             switch self {
-            case .cloudRunService(let service, _, _, let serviceAccount, _, _):
+            case .cloudRun(let service, _, _, let serviceAccount, _, _):
                 service.allowInvocation(from: serviceAccount)
-            case .cloudRunJobExecution(let job, let serviceAccount, _):
-                job.allowExecution(from: serviceAccount)
+            case .cloudRunJob(let job, let serviceAccount, let body):
+                // Any request body carries execution overrides.
+                job.allowExecution(from: serviceAccount, withOverrides: body != nil)
             case .http, .oauthHTTP, .pubSub:
-                break
-            }
-        }
-
-        fileprivate var httpProperties: AnyEncodable? {
-            switch resolved {
-            case .http(let uri, let method, let serviceAccount, let audience, let headers, let bodyBase64):
-                [
-                    "uri": uri,
-                    "httpMethod": method.rawValue,
-                    "headers": headers,
-                    "body": bodyBase64,
-                    "oidcToken": serviceAccount.map {
-                        [
-                            "serviceAccountEmail": $0.email,
-                            "audience": AnyEncodable(audience),
-                        ]
-                    },
-                ]
-            case .oauthHTTP(let uri, let method, let serviceAccount, let scope, let headers, let bodyBase64):
-                [
-                    "uri": uri,
-                    "httpMethod": method.rawValue,
-                    "headers": headers,
-                    "body": bodyBase64,
-                    "oauthToken": [
-                        "serviceAccountEmail": serviceAccount.email,
-                        "scope": scope,
-                    ],
-                ]
-            case .pubSub, .cloudRunService, .cloudRunJobExecution:
-                nil
-            }
-        }
-
-        fileprivate var pubSubProperties: AnyEncodable? {
-            switch resolved {
-            case .http, .oauthHTTP, .cloudRunService, .cloudRunJobExecution:
-                nil
-            case .pubSub(let topic, let dataBase64, let attributes):
-                [
-                    "topicName": topic.id,
-                    "data": dataBase64,
-                    "attributes": attributes,
-                ]
-            }
-        }
-
-        fileprivate func validate() {
-            switch resolved {
-            case .http(_, let method, let serviceAccount, let audience, _, let bodyBase64):
-                if bodyBase64 != nil {
-                    precondition(
-                        [.patch, .post, .put].contains(method),
-                        "HTTP bodies require PATCH, POST, or PUT"
-                    )
-                }
-                precondition(
-                    serviceAccount != nil || audience == nil,
-                    "an OIDC audience requires a service account"
-                )
-            case .oauthHTTP(_, let method, _, _, _, let bodyBase64):
-                if bodyBase64 != nil {
-                    precondition(
-                        [.patch, .post, .put].contains(method),
-                        "HTTP bodies require PATCH, POST, or PUT"
-                    )
-                }
-            case .pubSub(_, let dataBase64, let attributes):
-                precondition(
-                    dataBase64?.isEmpty == false || attributes.isEmpty == false,
-                    "a Pub/Sub target requires data or at least one attribute"
-                )
-            case .cloudRunService, .cloudRunJobExecution:
                 break
             }
         }

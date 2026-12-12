@@ -4,14 +4,15 @@ import Foundation
 
 extension Cloudflare {
     public final class Home: HomeProvider, @unchecked Sendable {
-        public enum Error: Swift.Error {
+        public enum Error: Swift.Error, Equatable {
             case itemNotFound
+            case httpFailure(status: UInt)
         }
         public let accountId: String
 
         private let apiToken: String
 
-        private let client: HTTPClient
+        private let executeRequest: @Sendable (HTTPClientRequest) async throws -> HTTPClientResponse
 
         private let namespaceName = "swift-cloud-assets"
 
@@ -22,10 +23,20 @@ extension Cloudflare {
             "https://api.cloudflare.com/client/v4/accounts/\(accountId)"
         }
 
-        public init(accountId: String, apiToken: String) {
+        public convenience init(accountId: String, apiToken: String) {
+            self.init(accountId: accountId, apiToken: apiToken) { request in
+                try await HTTPClient.shared.execute(request, timeout: .seconds(10))
+            }
+        }
+
+        init(
+            accountId: String,
+            apiToken: String,
+            executeRequest: @escaping @Sendable (HTTPClientRequest) async throws -> HTTPClientResponse
+        ) {
             self.accountId = accountId
             self.apiToken = apiToken
-            self.client = .shared
+            self.executeRequest = executeRequest
         }
 
         public func bootstrap(with context: Context) async throws {
@@ -43,7 +54,7 @@ extension Cloudflare {
             request.headers.add(name: "Content-Type", value: "application/json")
             request.headers.add(name: "Authorization", value: "Bearer \(apiToken)")
             request.body = try .bytes(JSONEncoder().encode(value))
-            _ = try await client.execute(request, timeout: .seconds(10))
+            _ = try await checkedResponse(for: request)
         }
 
         public func getItem<T: HomeProviderItem>(fileName: String, with context: Context) async throws -> T {
@@ -54,17 +65,30 @@ extension Cloudflare {
             )
             request.method = .GET
             request.headers.add(name: "Authorization", value: "Bearer \(apiToken)")
-            let response = try await client.execute(request, timeout: .seconds(10))
-            guard response.status != .notFound else {
-                throw Error.itemNotFound
-            }
+            let response = try await checkedResponse(for: request, readingItem: true)
             let bytes = try await response.body.collect(upTo: 16 * 1024 * 1024)
             let data = Data(bytes.readableBytesView)
             return try JSONDecoder().decode(NamespaceValue<T>.self, from: data).value
         }
 
         public func isItemNotFoundError(_ error: any Swift.Error) -> Bool {
-            error is Error
+            if case Error.itemNotFound = error {
+                return true
+            }
+            return false
+        }
+
+        private func checkedResponse(for request: HTTPClientRequest, readingItem: Bool = false) async throws
+            -> HTTPClientResponse
+        {
+            let response = try await executeRequest(request)
+            if readingItem, response.status == .notFound {
+                throw Error.itemNotFound
+            }
+            guard (200..<300).contains(response.status.code) else {
+                throw Error.httpFailure(status: response.status.code)
+            }
+            return response
         }
     }
 }
@@ -117,7 +141,7 @@ extension Cloudflare.Home {
         request.headers.add(name: "Content-Type", value: "application/json")
         request.headers.add(name: "Authorization", value: "Bearer \(apiToken)")
         request.body = try .bytes(JSONEncoder().encode(["title": namespaceName]))
-        let response = try await client.execute(request, timeout: .seconds(10))
+        let response = try await checkedResponse(for: request)
         let bytes = try await response.body.collect(upTo: 1024 * 1024)
         let data = Data(bytes.readableBytesView)
         return try JSONDecoder().decode(APIResponse<Namespace>.self, from: data)
@@ -129,7 +153,7 @@ extension Cloudflare.Home {
         )
         request.method = .GET
         request.headers.add(name: "Authorization", value: "Bearer \(apiToken)")
-        let response = try await client.execute(request, timeout: .seconds(10))
+        let response = try await checkedResponse(for: request)
         let bytes = try await response.body.collect(upTo: 1024 * 1024)
         let data = Data(bytes.readableBytesView)
         return try JSONDecoder().decode(APIResponse<[Namespace]>.self, from: data)

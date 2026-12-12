@@ -3,12 +3,23 @@ import CloudCore
 extension GCP {
     public struct Subscription: GCPResourceProvider {
         public let resource: Resource
-        public let ordersConsumerAfterAccessGrants: Bool
+        public let delivery: Delivery
+
+        /// The physical subscription name, known when the project is generated
+        /// so links do not make consumers depend on the subscription.
+        public let subscriptionName: String
+
+        /// Canonical identifier assembled without a dependency on this subscription.
+        public var subscriptionID: String {
+            "projects/\(resource.gcpProjectID)/subscriptions/\(subscriptionName)"
+        }
 
         public var name: Output<String> {
             resource.name
         }
 
+        /// Exactly-once delivery is supported only for pull subscriptions; publishers
+        /// may still publish duplicates and callers must use confirmed acknowledgements.
         public init(
             _ name: String,
             topic: Topic,
@@ -17,10 +28,19 @@ extension GCP {
             retryPolicy: RetryPolicy? = nil,
             deadLetterPolicy: DeadLetterPolicy? = nil,
             messageRetention: Duration? = nil,
+            enableMessageOrdering: Bool = false,
+            enableExactlyOnceDelivery: Bool = false,
+            filter: String? = nil,
+            retainAcknowledgedMessages: Bool = false,
             expiration: Expiration = .never,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
+            if enableExactlyOnceDelivery {
+                guard case .pull = delivery else {
+                    preconditionFailure("Exactly-once delivery requires a pull subscription")
+                }
+            }
             let acknowledgementSeconds = acknowledgementDeadline.components.seconds
             precondition(
                 (10...600).contains(acknowledgementSeconds),
@@ -33,20 +53,18 @@ extension GCP {
                 )
             }
             expiration.validate(messageRetention: messageRetention)
-            switch delivery {
-            case .pull:
-                ordersConsumerAfterAccessGrants = true
-            case .push:
-                ordersConsumerAfterAccessGrants = false
-            }
+            self.delivery = delivery
+            subscriptionName = tokenize(context.gcpStage, name, maxLength: 255)
 
             resource = Resource(
                 name: name,
                 type: "gcp:pubsub:Subscription",
                 properties: [
-                    "project": context.gcpProjectID,
-                    "name": tokenize(context.gcpStage, name, maxLength: 255),
-                    "topic": topic.name,
+                    "project": GCP.projectID(options: options, context: context),
+                    "name": subscriptionName,
+                    // The fully qualified ID keeps a topic in another project from
+                    // being resolved in the subscription's project.
+                    "topic": topic.id,
                     "ackDeadlineSeconds": acknowledgementSeconds,
                     "pushConfig": delivery.pushProperties,
                     "retryPolicy": retryPolicy?.properties,
@@ -55,6 +73,10 @@ extension GCP {
                         $0.protobufString
                     },
                     "expirationPolicy": expiration.properties,
+                    "enableMessageOrdering": enableMessageOrdering,
+                    "enableExactlyOnceDelivery": enableExactlyOnceDelivery,
+                    "filter": filter.map { GCP.literal($0, context: context) },
+                    "retainAckedMessages": retainAcknowledgedMessages,
                 ],
                 options: options,
                 context: context
@@ -63,7 +85,7 @@ extension GCP {
             if let deadLetterPolicy {
                 let pubSubIdentity = ServiceIdentity.shared(
                     .pubSub,
-                    options: options,
+                    options: GCP.derivedOptions(options),
                     context: context
                 )
                 _ = deadLetterPolicy.topic.allowPublishing(from: pubSubIdentity)
@@ -198,12 +220,12 @@ extension GCP.Subscription {
             name: "\(resource.chosenName)-subscriber-\(bindingName)",
             type: "gcp:pubsub:SubscriptionIAMMember",
             properties: [
-                "project": resource.context.gcpProjectID,
+                "project": resource.gcpProjectID,
                 "subscription": name,
                 "role": GCP.IAMRole.pubSubSubscriber.rawValue,
                 "member": member,
             ],
-            options: resource.options,
+            options: GCP.derivedOptions(resource.options),
             context: resource.context
         )
     }
@@ -219,20 +241,25 @@ extension GCP.Subscription {
 }
 
 extension GCP.Subscription: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.pubSubSubscriber.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [resource.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "subscription",
             name: resource.chosenName,
-            properties: ["name": name]
+            properties: [
+                "name": subscriptionName,
+                "id": subscriptionID,
+                "project": resource.gcpProjectID,
+            ]
         )
+    }
+
+    public func ordersConsumerAfterAccessGrants(_ consumer: Resource) -> Bool {
+        // A push subscription that delivers to the consumer depends on it, so the
+        // consumer cannot also wait for the subscription's grants.
+        guard case .push(let endpoint, _, let audience) = delivery else {
+            return true
+        }
+        return !GCP.references(endpoint, consumer) && !GCP.references(audience, consumer)
     }
 
     public func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider] {

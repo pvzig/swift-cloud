@@ -23,7 +23,7 @@ extension GCP {
                 name: name,
                 type: "gcp:artifactregistry:Repository",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
                     "repositoryId": tokenize(context.gcpStage, name, maxLength: 63),
                     "description": description,

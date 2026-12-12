@@ -141,7 +141,7 @@ extension Vercel {
 }
 
 extension Vercel.CDN {
-    public struct Origin {
+    public struct Origin: Sendable {
         public let url: String
         public let path: String
 

@@ -6,6 +6,16 @@ extension DigitalOcean {
             resource.output.keyPath("dockerCredentials")
         }
 
+        init(registry: DigitalOcean.ContainerRegistry) {
+            resource = .shared(
+                name: "\(registry.resource.chosenName)-docker-credentials",
+                type: "digitalocean:ContainerRegistryDockerCredentials",
+                properties: ["registryName": registry.name, "write": true],
+                options: registry.resource.options,
+                context: registry.resource.context
+            )
+        }
+
         public init(
             _ name: String,
             registryName: any Input<String>,

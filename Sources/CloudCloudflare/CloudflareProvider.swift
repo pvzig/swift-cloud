@@ -6,8 +6,8 @@ extension Provider {
     ) -> Self {
         return .init(
             plugin: .cloudflare,
-            configuration: [
-                "apiToken": apiToken
+            settings: [
+                "apiToken": .secret(apiToken)
             ],
             dependencies: []
         )
@@ -27,7 +27,7 @@ extension Cloudflare {
                 name: name,
                 type: "pulumi:providers:cloudflare",
                 properties: [
-                    "apiToken": apiToken
+                    "apiToken": context.store.projectSecret(apiToken, owner: "cloudflare:\(name)", property: "apiToken")
                 ],
                 options: nil,
                 context: context

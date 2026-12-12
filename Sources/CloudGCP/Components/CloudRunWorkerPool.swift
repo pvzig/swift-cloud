@@ -33,7 +33,8 @@ extension GCP {
         ) {
             CloudRunService.validateResourceLimits(cpu: cpu, memory: memory)
             scaling.validate()
-            CloudRunService.validateSecretEnvironment(secretEnvironment)
+            CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
+            let region = CloudRunService.resolvedRegion(location, vpc: vpc, options: options, context: context)
 
             self.serviceAccount = serviceAccount
             self.environment = Environment(environment, shape: .nameValueList, context: context)
@@ -42,33 +43,31 @@ extension GCP {
                 name: name,
                 type: "gcp:cloudrunv2:WorkerPool",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, maxLength: 49),
-                    "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
+                    "location": region.rawValue,
                     "deletionProtection": deletionProtection,
                     "scaling": scaling.properties,
                     "template": [
                         "serviceAccount": AnyEncodable(serviceAccount?.email),
                         "containers": [
-                            [
-                                "name": "worker",
-                                "image": image,
-                                "commands": command,
-                                "args": arguments,
-                                "envs": AnyEncodable(
+                            CloudRunService.containerProperties(
+                                name: "worker",
+                                image: image,
+                                cpu: cpu,
+                                memory: memory,
+                                environment: AnyEncodable(
                                     CloudRunEnvironment(
                                         environment: self.environment,
-                                        secrets: secretEnvironment
+                                        secrets: secretEnvironment,
+                                        context: context
                                     )
                                 ),
-                                "resources": [
-                                    "limits": [
-                                        "cpu": "\(cpu)",
-                                        "memory": memory,
-                                    ]
-                                ],
-                                "volumeMounts": volumeMounts.map(\.properties),
-                            ]
+                                command: command,
+                                arguments: arguments,
+                                volumeMounts: volumeMounts,
+                                context: context
+                            )
                         ],
                         "volumes": volumes.map(\.properties),
                         "vpcAccess": CloudRunService.vpcAccessProperties(vpc, egress: vpcEgress),
@@ -130,7 +129,4 @@ extension GCP.CloudRunWorkerPool: EnvironmentProvider, GCPRoleProvider {
         return serviceAccount
     }
 
-    public var gcpContext: Context {
-        workerPool.context
-    }
 }

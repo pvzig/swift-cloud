@@ -53,6 +53,9 @@ directory in your project.
 
 ### Prepare your environment
 
+This branch requires Swift 6.3 or later and macOS 26 or later. The repository
+pins its development toolchain in `.swift-version` for use with mise.
+
 #### Setup Docker
 
 In order to use Swift Cloud you need to have Docker installed on your machine.
@@ -87,17 +90,24 @@ aws configure
 
 #### Setup GCP
 
-Google Cloud resources use Application Default Credentials. Authenticate the
-Pulumi GCP provider, then configure Docker for the Artifact Registry hostname in
-the region you deploy to:
+The Pulumi GCP provider and the Cloud Storage home use Application Default
+Credentials (ADC). Docker's Artifact Registry credential helper uses its own
+configured authentication. For local development, configure both:
 
 ```bash
+gcloud auth login
 gcloud auth application-default login
 gcloud auth configure-docker us-east1-docker.pkg.dev
 ```
 
 The deploying identity needs permission to activate the APIs and create the
-resources declared by the project.
+resources declared by the project, plus `storage.buckets.list` and
+`storage.buckets.create` on the project for the home bucket.
+
+The home also needs object read/write access to its bucket. GoogleAuth currently
+supports user/service-account ADC and attached workload credentials, but does not
+load impersonated or external-account ADC JSON. Configure `GCP.Home` with explicit
+`clientOptions` when supplying supported custom credentials or a quota project.
 
 ### Add to your project
 
@@ -216,6 +226,33 @@ We abstracted this concept into a `HomeProvider` protocol, and allow you to
 decide where your configuration is stored. By default, Swift Cloud uses the AWS
 S3 service to store your configuration, but you can easily swap this out for any
 other provider that supports the `HomeProvider` protocol.
+
+A custom `HomeProvider` must implement `isItemNotFoundError(_:)` and return
+`true` only for errors from `getItem` that mean the item does not exist. Swift
+Cloud creates a new passphrase or starts from empty state only for such errors,
+and stops on every other failure so a transient error can never replace the
+passphrase that encrypts your stack's secrets. A provider that forwards to
+another home should forward this method as well.
+
+Each stage uses its own Pulumi workspace. Build artifacts are shared within a
+checkout, so simultaneous commands wait for the active command to finish.
+The cancel command can still reach a running deployment. A local build does
+not write deployment state.
+
+If Pulumi fails after changing resources, Swift Cloud publishes the partial
+checkpoint and exits with an error. A failed upload leaves the checkpoint on
+disk. The next mutating command retries it when the Home still has the same
+revision. If both copies changed, the error identifies the local checkpoint
+to reconcile with the Home.
+
+The GCP home uses Google's Storage SDK with ADC. Existing bucket names, object
+paths, and JSON state formats are preserved. If an earlier checkout used
+`gcloud auth login` for home access, configure ADC before upgrading. The SDK
+does not inherit the gcloud CLI's active account.
+
+The AWS home needs `s3:ListBucket` on its bucket in addition to `s3:GetObject`
+and `s3:PutObject`. Without it, S3 reports a missing object as access denied,
+which Swift Cloud cannot distinguish from a real permission failure.
 
 For quick prototyping, you can use the `Home.Local` provider, which stores your
 configuration in a local file. This is great for testing and development, but
@@ -506,8 +543,11 @@ Authenticate Pulumi with [Application Default Credentials](https://cloud.google.
 and configure Docker for each Artifact Registry hostname before deploying an
 image, for example `gcloud auth configure-docker us-east1-docker.pkg.dev`.
 `GCPProject` stores its passphrase and local Pulumi snapshot in a
-project-specific Cloud Storage bucket through the authenticated `gcloud storage`
-command. Override `home` with `.local()` only when local-only state is intentional.
+project-specific Cloud Storage bucket, `swift-cloud-assets-<project ID>`,
+through Google's Storage SDK and ADC. Swift Cloud only uses that bucket after confirming it belongs to your
+project, and creates the passphrase with a create-only upload so an existing one
+is never overwritten. Override `home` with `.local()` only when local-only state
+is intentional.
 
 Every GCP infrastructure executable must declare the Google Cloud project ID;
 the region defaults to `us-central1` when omitted:
@@ -564,6 +604,24 @@ let service = GCP.CloudRunService(
 )
 ```
 
+`ContainerImage` writes its Dockerfile with a Dockerfile-specific ignore file
+that sends only the built binary, its resource bundles, and the `Content`,
+`Public`, `Resources`, and `Output` folders to Docker. A project `.dockerignore`
+that excludes `.build` therefore does not affect the image, and unrelated file
+changes do not trigger a rebuild. Images that share a `targetName` compile it
+once. By default the binary is compiled in a `swift` Ubuntu container, which
+runs under emulation on Apple silicon; pass `build: .staticLinuxSDK` to
+cross-compile natively with the static Linux Swift SDK instead.
+
+A workload given a `vpc` runs in the VPC's region, because Direct VPC egress
+only attaches to a subnet in the workload's own region. Memory accepts any
+quantity Cloud Run accepts, such as `512Mi`, `1Gi`, `0.5Gi`, or `1G`.
+Environment keys that normalize to the same variable name, such as `api-key`
+and `API_KEY`, are rejected. Text in `command`, `arguments`, and environment
+values reaches the container verbatim, so shell syntax such as `${HOME}` is not
+treated as a Pulumi reference, while interpolated outputs such as
+`"gs://\(bucket.name)"` still resolve.
+
 #### Cloud Run Job
 
 This component runs a container to completion for batch and scheduled work.
@@ -602,6 +660,11 @@ gRPC document and authorizes it to invoke its Cloud Run backends. The provider
 generates a unique config ID for each immutable revision, including when an
 interpolated backend URL or service-account email changes.
 
+API Gateway calls backends through their public `run.app` URL, so backends must
+use the default `.all` ingress; the component rejects internal-only backends.
+The identity running Swift Cloud needs `roles/iam.serviceAccountUser` on the
+gateway's service account to attach it to the configuration.
+
 ```swift
 let gatewayIdentity = GCP.ServiceAccount("gateway")
 let gateway = GCP.APIGateway(
@@ -615,7 +678,9 @@ let gateway = GCP.APIGateway(
 #### Bucket
 
 This component creates a Cloud Storage bucket with optional object versioning
-and public read access.
+and public read access. Outside production stages, `forceDestroy` defaults to
+`true` so removing a stage also deletes its objects, matching AWS buckets;
+production buckets must be emptied first unless you pass `forceDestroy: true`.
 
 ```swift
 let bucket = GCP.Bucket(
@@ -634,6 +699,10 @@ service.link(bucket)
 OIDC-authenticated push delivery, retry policies, and dead-letter topics.
 Subscriptions do not expire by default; pass `expiration: .after(...)` when
 inactivity-based deletion is intentional.
+Pull subscriptions can opt into `enableExactlyOnceDelivery` and
+`enableMessageOrdering`; exactly-once delivery is rejected for push subscriptions.
+`filter` and `retainAcknowledgedMessages` configure subscription behavior without
+changing the runtime client's retry or acknowledgement policy.
 
 ```swift
 let events = GCP.Topic(
@@ -642,7 +711,7 @@ let events = GCP.Topic(
 )
 
 let subscription = GCP.Subscription(
-    "events-worker",
+    "events-pull",
     topic: events,
     retryPolicy: .init(
         minimumBackoff: .seconds(10),
@@ -655,13 +724,21 @@ worker.link(subscription)
 
 For authenticated push delivery, grant the Pub/Sub service identity token
 creation access on the push service account and grant that account invocation
-access to the receiving Cloud Run service.
+access to the receiving Cloud Run service. Subscriptions reference their topic
+by its full ID, so a topic declared under a `GCP.Provider` for another project
+works.
 
 #### Cloud Tasks Queue
 
 This component creates an HTTP task queue with dispatch limits, retry policy,
 OIDC authentication, and queue-scoped enqueuer access. Applications create the
 individual tasks and their request payloads through the Cloud Tasks API.
+
+Cloud Tasks reserves a deleted queue's name for several days, so the queue name
+ends with a random suffix that changes when the stack recreates the queue. Use
+the `QUEUE_<NAME>_NAME` or `QUEUE_<NAME>_ID` link variables rather than a
+hard-coded name. Task logging is off by default; pass `loggingSampleRatio` to
+enable it.
 
 ```swift
 let dispatcherIdentity = GCP.ServiceAccount("task-dispatcher")
@@ -677,7 +754,10 @@ let queue = GCP.TaskQueue(
 #### Cloud Scheduler
 
 This component schedules HTTP, Pub/Sub, Cloud Run service, or Cloud Run job
-targets and creates the destination IAM grants for the convenience targets.
+targets and creates the destination IAM grants for the convenience targets. A
+Cloud Run job target with a request body runs with execution overrides, so it is
+granted `roles/run.jobsExecutorWithOverrides` instead of `roles/run.invoker`.
+`attemptDeadline` applies only to HTTP targets and defaults to 180 seconds.
 
 ```swift
 let schedulerIdentity = GCP.ServiceAccount("scheduler")
@@ -693,7 +773,13 @@ let schedule = GCP.SchedulerJob(
 #### Eventarc Trigger
 
 This component routes Google Cloud events to Cloud Run or Workflows and grants
-the trigger identity permission to invoke its destination.
+the trigger identity permission to invoke its destination. For Cloud Storage
+events it also allows the project's Cloud Storage service agent to publish to
+Pub/Sub.
+
+Criteria are matched against the event, so they need physical names. Use
+`.bucket(bucket)` or pass an output such as `bucket.name` rather than the name
+you gave the component.
 
 ```swift
 let eventIdentity = GCP.ServiceAccount("event-receiver")
@@ -703,7 +789,7 @@ let trigger = GCP.EventarcTrigger(
     eventType: "google.cloud.storage.object.v1.finalized",
     target: .cloudRun(service, path: "/events/storage"),
     serviceAccount: eventIdentity,
-    criteria: [.init(attribute: "bucket", value: "assets")]
+    criteria: [.bucket(bucket)]
 )
 ```
 
@@ -715,8 +801,14 @@ and read replicas. It defaults to Enterprise edition, which supports the
 default custom tier. Use `edition: .enterprisePlus` with a compatible
 predefined `tier` to select Enterprise Plus; replicas use the same edition.
 
+Cloud SQL reserves a deleted instance's name for up to a week, so instance names
+end with a random suffix that changes when the instance is recreated. Use the
+`SQLDB_<NAME>_CONNECTION_NAME` link variable to connect. PostgreSQL IAM users are
+left in the database when a link is removed, because PostgreSQL cannot drop a
+role that owns objects.
+
 ```swift
-let vpc = GCP.VPC("main")
+let vpc = GCP.VPC("network")
 
 let database = GCP.SQLDatabase(
     "main",
@@ -735,7 +827,10 @@ service.link(database)
 
 This component creates a stage-scoped named Firestore database and its declared
 composite indexes. Pass `databaseID: "(default)"` only when the project-global
-default database is intentionally shared across stages.
+default database is intentionally shared across stages. Removing a stage deletes
+its database unless deletion protection is on, which it is by default in
+production. Indexes are identified by their fields, so reordering the list
+changes nothing.
 
 ```swift
 let documents = GCP.FirestoreDatabase(
@@ -754,7 +849,11 @@ service.link(documents)
 #### Spanner
 
 These components create a regional or multi-region Spanner instance and a
-database with an optional initial schema.
+database with an optional initial schema. Autoscaling instances default to
+Enterprise edition because the managed autoscaler is not available in Standard
+edition, and their limits are whole nodes: multiples of 1000 processing units,
+starting at 1000. Outside production stages, `forceDestroy` defaults to `true`
+so an instance with backups can still be removed.
 
 ```swift
 let instance = GCP.Spanner.Instance(
@@ -811,11 +910,14 @@ let service = GCP.CloudRunService(
 #### VPC
 
 This component creates a custom-mode VPC, a regional subnet, and private
-service access for resources such as Cloud SQL and Memorystore.
+service access for resources such as Cloud SQL and Memorystore. Google keeps a
+deleted Cloud SQL instance attached to the private services connection for
+several days, so the connection is abandoned rather than deleted when a stage
+is removed; deleting the network removes its peering.
 
 ```swift
 let vpc = GCP.VPC(
-    "main",
+    "network",
     subnetCIDR: "10.0.0.0/20",
     privateServicePrefixLength: 16
 )
@@ -824,7 +926,8 @@ let vpc = GCP.VPC(
 #### Firewall Rule
 
 This resource creates an ingress or egress VPC firewall rule with an explicit
-allow or deny action.
+allow or deny action. Firewall logging is off by default, as in Google Cloud;
+pass `logging: .includeAllMetadata` or `.excludeAllMetadata` to enable it.
 
 ```swift
 let firewall = GCP.FirewallRule(
@@ -838,7 +941,7 @@ let firewall = GCP.FirewallRule(
 #### NAT Gateway
 
 This component creates Cloud NAT for outbound internet access from private
-subnets.
+subnets in the VPC's region.
 
 ```swift
 let nat = GCP.NATGateway(
@@ -853,7 +956,10 @@ let nat = GCP.NATGateway(
 This component places a global HTTPS load balancer, managed certificate, and
 DNS record in front of one Cloud Run service. The Cloud DNS zone must already
 exist, and the service must use `internalLoadBalancer` ingress so its `run.app`
-hostname cannot bypass the edge policy.
+hostname cannot bypass the edge policy. Request logging is off by default; pass
+`requestLogging: .sampled(rate: 0.1)` to log a fraction of requests. Changing a
+literal hostname creates a new certificate before the old one is deleted, so the
+proxy is never left without one.
 
 ```swift
 let edgeService = GCP.CloudRunService(
@@ -877,7 +983,9 @@ let loadBalancer = GCP.HTTPSLoadBalancer(
 #### CDN
 
 This component creates a global HTTPS load balancer and Cloud CDN distribution
-with path-based Cloud Run, Cloud Storage, or external origins.
+with path-based Cloud Run, Cloud Storage, or external origins. Origins are
+identified by their path, so each path must be unique and reordering origins
+changes nothing.
 
 ```swift
 let assets = GCP.Bucket("assets", publicReadAccess: true)
@@ -893,9 +1001,15 @@ let cdn = GCP.CDN(
 )
 ```
 
-Google Cloud resource names must start with a lowercase letter, so Swift Cloud
-prefixes stages such as `123-fix-login` with `s-` when generating physical
-names, and hashes overlong names within each Google Cloud service's limit.
+Google Cloud resource names must start with a lowercase letter, and Pub/Sub and
+Cloud Storage reject names that begin with `goog`, so Swift Cloud turns stages
+such as `123-fix-login` or `google-sso` into `s-123-fix-login-<hash>` and
+`s-google-sso-<hash>` when generating physical names. The hash keeps them from
+colliding with a branch literally named `s-123-fix-login`. Bucket names also
+shorten `google` to `ggl`, and overlong names are hashed within each Google
+Cloud service's limit. Two components of different types cannot share a name,
+such as `GCP.VPC("main")` and `GCP.SQLDatabase("main")`, because their Pulumi
+resources would collide; Swift Cloud stops with an error naming both.
 Cloud Run owns the `PORT` environment variable; the `port:` argument
 configures the container port without setting that variable. Serverless network
 endpoint groups are created in the region of the Cloud Run service they front,
@@ -975,13 +1089,26 @@ Here is a list of all the linked resources:
 | GCP Cloud Storage   | `BUCKET_<NAME>_NAME`         |
 | GCP Cloud Storage   | `BUCKET_<NAME>_URL`          |
 | GCP Secret Manager  | `SECRET_<NAME>_NAME`         |
+| GCP Secret Manager  | `SECRET_<NAME>_ID`           |
+| GCP Secret Manager  | `SECRET_<NAME>_PROJECT`      |
 | GCP Pub/Sub Topic   | `TOPIC_<NAME>_NAME`          |
 | GCP Pub/Sub Topic   | `TOPIC_<NAME>_ID`            |
+| GCP Pub/Sub Topic   | `TOPIC_<NAME>_PROJECT`       |
 | GCP Subscription    | `SUBSCRIPTION_<NAME>_NAME`   |
+| GCP Subscription    | `SUBSCRIPTION_<NAME>_ID`     |
+| GCP Subscription    | `SUBSCRIPTION_<NAME>_PROJECT` |
 | GCP Cloud Tasks     | `QUEUE_<NAME>_NAME`          |
 | GCP Cloud Tasks     | `QUEUE_<NAME>_ID`            |
+| GCP Cloud Tasks     | `QUEUE_<NAME>_PROJECT`       |
+| GCP Cloud Tasks     | `QUEUE_<NAME>_LOCATION`      |
+| GCP Cloud Run Job   | `JOB_<NAME>_NAME`            |
+| GCP Cloud Run Job   | `JOB_<NAME>_ID`              |
+| GCP Cloud Run Job   | `JOB_<NAME>_PROJECT`         |
+| GCP Cloud Run Job   | `JOB_<NAME>_LOCATION`        |
 | GCP Cloud SQL       | `SQLDB_<NAME>_CONNECTION_NAME` |
 | GCP Cloud SQL       | `SQLDB_<NAME>_DATABASE_NAME` |
+| GCP Cloud SQL       | `SQLDB_<NAME>_PORT`          |
+| GCP Cloud SQL       | `SQLDB_<NAME>_SCHEME`        |
 | GCP Firestore       | `FIRESTORE_<NAME>_NAME`      |
 | GCP Firestore       | `FIRESTORE_<NAME>_PROJECT_ID` |
 | GCP Spanner         | `SPANNER_<NAME>_NAME`        |
@@ -990,3 +1117,63 @@ Here is a list of all the linked resources:
 | GCP Memorystore     | `CACHE_<NAME>_HOSTNAME`      |
 | GCP Memorystore     | `CACHE_<NAME>_PORT`          |
 | GCP Memorystore     | `CACHE_<NAME>_URL`           |
+
+### Optional GCP runtime clients
+
+`CloudSDK` provides dependency-free `TopicBinding`, `SubscriptionBinding`,
+`BucketBinding`, `QueueBinding`, `SecretBinding`, and `JobBinding` values. Read
+an explicit environment snapshot at application startup so missing bindings throw
+a descriptive error rather than failing on first use:
+
+```swift
+import Foundation
+import CloudSDK
+import PubSubRuntime
+
+let environment = ResourceEnvironment(ProcessInfo.processInfo.environment)
+let topic = try TopicBinding(id: environment.require("TOPIC_EVENTS_ID"))
+let publisher = try await topic.publisher().build()
+// Publish with your existing PubSub API, then await publisher.shutdown().
+```
+
+Add only the runtime products used by your server target:
+
+| Product | API | Responsibility |
+| --- | --- | --- |
+| `PubSubRuntime` | `TopicBinding.publisher`, `SubscriptionBinding.subscribe` | Native PubSub builders and streams; caller owns shutdown. |
+| `StorageRuntime` | `BucketClient` | Streaming reads and uploads with original checksums and preconditions. |
+| `TasksRuntime` | `QueueClient` | Native task requests and HTTP tasks, explicit task IDs and schedules. |
+| `SecretsRuntime` | `SecretClient` | Versioned secret reads, preserving response integrity metadata. |
+| `RunRuntime` | `JobClient` | Run/await jobs and inspect jobs or executions. |
+
+Official clients are injected into the adapters and remain caller-owned. For
+example, `SecretClient(binding, client: try SecretManagerServiceClient(options))`
+uses the selected credentials and quota project. Declare directly any Google
+package whose types your application imports; these products do not re-export
+all SDK dependencies. Resource names retain the resource's project even when the
+application runs in another project.
+
+These runtime products do not depend on `CloudCore` or provision resources.
+Pulumi owns resource definitions and IAM; applications own requests and client
+lifetime. Task IDs request service-side deduplication, secret `latest` is resolved
+on each access, and cancelling a job wait does not cancel the remote execution.
+Firestore, Spanner, SQL query clients, and Redis protocol clients are not supplied
+by these adapters.
+
+### Cloud Run operations
+
+From this repository, the separate `gcp` executable uses ADC and does not prepare
+or mutate a Pulumi stack:
+
+```sh
+swift run gcp services --project my-project --region us-central1
+swift run gcp job worker --project my-project --region us-central1
+swift run gcp run-job worker --project my-project --region us-central1 --wait
+```
+
+`services` follows pagination and fails if any requested region is unreachable;
+`job` reads job conditions. `run-job` explicitly starts a new execution and prints
+an operation name, or an execution name, task counts and conditions with `--wait`.
+It does not automatically reissue a command after an ambiguous failure.
+All commands accept `--quota-project`; inspection and execution require their
+respective IAM permissions. No command changes resource definitions or IAM.

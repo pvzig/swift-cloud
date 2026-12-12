@@ -36,7 +36,7 @@ extension AWS.Cron {
     public func invoke(_ function: AWS.Function) -> AWS.Cron {
         function.grantInvokePermission(to: eventRule, principal: "events.amazonaws.com")
 
-        _ = Resource(
+        _ = Resource.shared(
             name: tokenize(eventRule.chosenName, function.function.chosenName, "target"),
             type: "aws:cloudwatch:EventTarget",
             properties: [

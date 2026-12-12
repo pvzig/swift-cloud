@@ -32,7 +32,7 @@ extension GCP {
                 name: name,
                 type: "gcp:compute:Network",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, maxLength: 63),
                     "autoCreateSubnetworks": false,
                     "routingMode": "REGIONAL",
@@ -45,7 +45,7 @@ extension GCP {
                 name: "\(name)-subnet",
                 type: "gcp:compute:Subnetwork",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, "subnet", maxLength: 63),
                     "region": self.location.rawValue,
                     "network": network.id,
@@ -60,7 +60,7 @@ extension GCP {
                 name: "\(name)-private-services-range",
                 type: "gcp:compute:GlobalAddress",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, "private-services", maxLength: 63),
                     "purpose": "VPC_PEERING",
                     "addressType": "INTERNAL",
@@ -78,6 +78,11 @@ extension GCP {
                     "network": network.id,
                     "service": "servicenetworking.googleapis.com",
                     "reservedPeeringRanges": [privateAddress.name],
+                    // Google keeps producer resources, such as a deleted Cloud SQL
+                    // instance, attached to the connection for days, so deleting it
+                    // fails when a stage is removed. Abandoning it lets the network
+                    // deletion remove the peering instead.
+                    "deletionPolicy": "ABANDON",
                 ],
                 options: options,
                 context: context,

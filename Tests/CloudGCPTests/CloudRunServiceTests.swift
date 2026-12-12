@@ -54,7 +54,7 @@ struct CloudRunServiceTests {
         let template = try #require(serviceProperties["template"] as? [String: Any])
         #expect(template["serviceAccount"] as? String == "${testing-backend-service-account.email}")
         #expect(template["maxInstanceRequestConcurrency"] as? Int == 40)
-        #expect(template["timeout"] as? String == "300.5s")
+        #expect(template["timeout"] as? String == "300.500s")
         let scaling = try #require(template["scaling"] as? [String: Any])
         #expect(scaling["minInstanceCount"] as? Int == 1)
         #expect(scaling["maxInstanceCount"] as? Int == 4)
@@ -164,18 +164,46 @@ struct CloudRunServiceTests {
         #expect(imageProperties["push"] as? Bool == true)
         #expect(imageProperties["platforms"] as? [String] == ["linux/amd64"])
         let dockerfile = try #require(imageProperties["dockerfile"] as? [String: Any])
-        let inlineDockerfile = try #require(dockerfile["inline"] as? String)
-        #expect(inlineDockerfile.contains("ExampleService"))
-        #expect(inlineDockerfile.contains("CMD [\"--hostname\", \"0.0.0.0\", \"--port\", \"8080\"]"))
-        #expect(dockerfile["location"] == nil)
+        // A Dockerfile on disk gets its own ignore file, which takes precedence
+        // over a project `.dockerignore` that commonly excludes `.build`.
+        #expect(dockerfile["inline"] == nil)
+        #expect(dockerfile["location"] as? String == image.dockerfilePath)
+        #expect(image.dockerfile.contains("COPY ./.build/x86_64-unknown-linux-gnu/release/ExampleService ."))
+        #expect(image.dockerfile.contains("CMD [\"--hostname\", \"0.0.0.0\", \"--port\", \"8080\"]"))
+        // Only the build products are sent, so Pulumi state under .cloud never
+        // changes the context hash.
+        let ignore = image.dockerIgnore.split(separator: "\n")
+        #expect(ignore.first == "*")
+        #expect(ignore.contains("!.build/x86_64-unknown-linux-gnu/release/ExampleService"))
+        #expect(ignore.contains { $0.contains(".cloud") } == false)
         #expect(context.store.builds.count == 1)
+        #expect(context.store.preparations.count == 1)
+    }
+
+    @Test("Images built from one target compile it once")
+    func sharedImageBuild() throws {
+        let context = makeContext()
+        let repository = GCP.ArtifactRegistry("containers", context: context)
+        _ = GCP.ContainerImage("api", targetName: "App", repository: repository, context: context)
+        _ = GCP.ContainerImage("worker", targetName: "App", repository: repository, context: context)
+        let fast = GCP.ContainerImage(
+            "jobs",
+            targetName: "App",
+            repository: repository,
+            build: .staticLinuxSDK,
+            context: context
+        )
+
+        #expect(context.store.builds.count == 2)
+        #expect(fast.dockerfile.contains("COPY ./.build/x86_64-swift-linux-musl/release/App ."))
+        #expect(fast.dockerIgnore.contains("!.build/x86_64-swift-linux-musl/release/App"))
     }
 
     @Test("Explicit container arguments replace the default server bind arguments")
     func explicitContainerArguments() throws {
         let context = makeContext()
         let repository = GCP.ArtifactRegistry("containers", context: context)
-        _ = GCP.ContainerImage(
+        let image = GCP.ContainerImage(
             "backend",
             targetName: "ExampleService",
             repository: repository,
@@ -183,10 +211,7 @@ struct CloudRunServiceTests {
             context: context
         )
 
-        let imageProperties = try properties(type: "docker-build:Image", in: context)
-        let dockerfile = try #require(imageProperties["dockerfile"] as? [String: Any])
-        let inlineDockerfile = try #require(dockerfile["inline"] as? String)
-        #expect(inlineDockerfile.contains("CMD [\"serve\", \"--config\", \"production.json\"]"))
-        #expect(inlineDockerfile.contains("--hostname") == false)
+        #expect(image.dockerfile.contains("CMD [\"serve\", \"--config\", \"production.json\"]"))
+        #expect(image.dockerfile.contains("--hostname") == false)
     }
 }

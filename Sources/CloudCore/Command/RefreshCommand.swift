@@ -13,9 +13,9 @@ extension Command {
         func invoke(with context: Context) async throws {
             let spinner = UI.spinner(label: "Refreshing application state")
             do {
-                let prepared = try await prepare(with: context)
-                let output = try await prepared.client.invoke(
-                    command: "refresh",
+                let prepared = try await prepare(with: context, for: .update)
+                let output = try await prepared.mutate(
+                    "refresh",
                     arguments: ["--clear-pending-creates", "--skip-preview", "--yes"],
                     onEvent: { spinner.push($0.string()) }
                 )

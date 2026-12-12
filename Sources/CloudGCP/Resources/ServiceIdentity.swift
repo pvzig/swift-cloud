@@ -2,6 +2,10 @@ import CloudCore
 
 extension GCP {
     /// Materializes the Google-managed service agent for an activated API.
+    ///
+    /// Only APIs with a primary service agent return an email and member. Cloud
+    /// Storage and API Gateway, for example, do not; use
+    /// ``GCP/storageServiceAgentMember(options:context:)`` for Cloud Storage.
     public struct ServiceIdentity: GCPResourceProvider {
         public let resource: Resource
 
@@ -11,25 +15,6 @@ extension GCP {
 
         public var member: Output<String> {
             resource.output.keyPath("member")
-        }
-
-        public init(
-            _ name: String,
-            service api: API,
-            options: Resource.Options? = nil,
-            context: Context = .current
-        ) {
-            _ = name
-            resource = GCP.sharedResource(
-                name: "\(tokenize(api.rawValue))-service-identity",
-                type: "gcp:projects:ServiceIdentity",
-                properties: [
-                    "project": context.gcpProjectID,
-                    "service": api.rawValue,
-                ],
-                options: options,
-                context: context
-            )
         }
 
         /// Returns the project's service agent for `api`, materializing it once.
@@ -47,10 +32,12 @@ extension GCP {
                 name: name,
                 type: "gcp:projects:ServiceIdentity",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "service": api.rawValue,
                 ],
-                options: options,
+                // The agent is shared by every component in the project, so it
+                // takes only the provider from any one of them.
+                options: GCP.derivedOptions(options),
                 context: context
             )
             return .init(resource: resource)

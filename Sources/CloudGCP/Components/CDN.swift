@@ -35,6 +35,7 @@ extension GCP {
             origins: [Origin],
             domainName: DomainName,
             policy: HTTPSLoadBalancer.CDN = .enabled(),
+            requestLogging: HTTPSLoadBalancer.RequestLogging = .disabled,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
@@ -51,14 +52,25 @@ extension GCP {
             for origin in origins {
                 origin.validate()
             }
+            precondition(
+                Set(origins.map(\.urlMapPath)).count == origins.count,
+                "CDN origin paths must be unique"
+            )
+            requestLogging.validate()
 
             self.domainName = domainName
+            let projectID = GCP.projectID(options: options, context: context)
             var endpointGroups: [Resource] = []
             var endpoints: [Resource] = []
             var backends: [Resource] = []
 
-            for (offset, origin) in origins.enumerated() {
-                let originName = "\(name)-origin-\(offset + 1)"
+            for origin in origins {
+                // Origins are named by path rather than position, so reordering
+                // them changes nothing and an origin can be removed while the
+                // others keep their resources.
+                let originID = "origin-\(digest(origin.urlMapPath))"
+                let originName = "\(name)-\(originID)"
+                let physicalName = tokenize(context.gcpStage, name, originID)
 
                 switch origin.source {
                 case .bucket(let bucket):
@@ -66,15 +78,8 @@ extension GCP {
                         name: "\(originName)-backend",
                         type: "gcp:compute:BackendBucket",
                         properties: [
-                            "project": context.gcpProjectID,
-                            "name": tokenize(
-                                context.gcpStage,
-                                name,
-                                "origin",
-                                "\(offset + 1)",
-                                "backend",
-                                maxLength: 63
-                            ),
+                            "project": projectID,
+                            "name": tokenize(physicalName, "backend", maxLength: 63),
                             "bucketName": bucket.name,
                             "enableCdn": policy.isEnabled,
                             "cdnPolicy": policy.properties,
@@ -86,57 +91,16 @@ extension GCP {
                     backends.append(backend)
 
                 case .cloudRun(let service):
-                    precondition(
-                        service.ingress == .internalLoadBalancer,
-                        "CDN-backed Cloud Run services require internalLoadBalancer ingress"
-                    )
-                    service.makePublic()
-                    let endpointGroup = Resource(
-                        name: "\(originName)-neg",
-                        type: "gcp:compute:RegionNetworkEndpointGroup",
-                        properties: [
-                            "project": context.gcpProjectID,
-                            "name": tokenize(
-                                context.gcpStage,
-                                name,
-                                "origin",
-                                "\(offset + 1)",
-                                "neg",
-                                maxLength: 63
-                            ),
-                            // A serverless NEG must live in the same region as its
-                            // Cloud Run service, which may differ per origin.
-                            "region": service.location,
-                            "networkEndpointType": "SERVERLESS",
-                            "cloudRun": ["service": service.name],
-                        ],
+                    let (endpointGroup, backend) = GCP.cloudRunBackend(
+                        originName,
+                        physicalName: [name, originID],
+                        service: service,
+                        cdn: policy,
+                        logging: requestLogging,
                         options: options,
                         context: context
                     )
                     endpointGroups.append(endpointGroup)
-                    let backend = Resource(
-                        name: "\(originName)-backend",
-                        type: "gcp:compute:BackendService",
-                        properties: [
-                            "project": context.gcpProjectID,
-                            "name": tokenize(
-                                context.gcpStage,
-                                name,
-                                "origin",
-                                "\(offset + 1)",
-                                "backend",
-                                maxLength: 63
-                            ),
-                            "loadBalancingScheme": "EXTERNAL_MANAGED",
-                            "protocol": "HTTP",
-                            "enableCdn": policy.isEnabled,
-                            "cdnPolicy": policy.properties,
-                            "backends": [["group": endpointGroup.id]],
-                            "logConfig": ["enable": true, "sampleRate": 1.0],
-                        ],
-                        options: options,
-                        context: context
-                    )
                     backends.append(backend)
 
                 case .external(let hostname, let port, let originProtocol):
@@ -144,15 +108,8 @@ extension GCP {
                         name: "\(originName)-neg",
                         type: "gcp:compute:GlobalNetworkEndpointGroup",
                         properties: [
-                            "project": context.gcpProjectID,
-                            "name": tokenize(
-                                context.gcpStage,
-                                name,
-                                "origin",
-                                "\(offset + 1)",
-                                "neg",
-                                maxLength: 63
-                            ),
+                            "project": projectID,
+                            "name": tokenize(physicalName, "neg", maxLength: 63),
                             "networkEndpointType": "INTERNET_FQDN_PORT",
                             "defaultPort": port,
                         ],
@@ -164,7 +121,7 @@ extension GCP {
                         name: "\(originName)-endpoint",
                         type: "gcp:compute:GlobalNetworkEndpoint",
                         properties: [
-                            "project": context.gcpProjectID,
+                            "project": projectID,
                             "globalNetworkEndpointGroup": endpointGroup.name,
                             "fqdn": hostname,
                             "port": port,
@@ -177,22 +134,15 @@ extension GCP {
                         name: "\(originName)-backend",
                         type: "gcp:compute:BackendService",
                         properties: [
-                            "project": context.gcpProjectID,
-                            "name": tokenize(
-                                context.gcpStage,
-                                name,
-                                "origin",
-                                "\(offset + 1)",
-                                "backend",
-                                maxLength: 63
-                            ),
+                            "project": projectID,
+                            "name": tokenize(physicalName, "backend", maxLength: 63),
                             "loadBalancingScheme": "EXTERNAL_MANAGED",
                             "protocol": originProtocol.rawValue,
                             "enableCdn": policy.isEnabled,
                             "cdnPolicy": policy.properties,
                             "backends": [["group": endpointGroup.id]],
                             "customRequestHeaders": ["Host: \(hostname)"],
-                            "logConfig": ["enable": true, "sampleRate": 1.0],
+                            "logConfig": requestLogging.properties,
                         ],
                         options: options,
                         context: context,
@@ -220,7 +170,7 @@ extension GCP {
                 name: "\(name)-url-map",
                 type: "gcp:compute:URLMap",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": projectID,
                     "name": tokenize(context.gcpStage, name, "url-map", maxLength: 63),
                     "defaultService": defaultBackend.id,
                     "hostRules": [["hosts": [domainName.hostname], "pathMatcher": "origins"]],
@@ -236,73 +186,18 @@ extension GCP {
                 context: context
             )
 
-            certificate = Resource(
-                name: "\(name)-certificate",
-                type: "gcp:compute:ManagedSslCertificate",
-                properties: [
-                    "project": context.gcpProjectID,
-                    "name": tokenize(
-                        context.gcpStage,
-                        name,
-                        "certificate",
-                        digest(domainName.hostname),
-                        maxLength: 63
-                    ),
-                    "managed": ["domains": [domainName.hostname]],
-                ],
+            let frontend = GCP.HTTPSFrontend(
+                name,
+                urlMap: urlMap,
+                domainName: domainName,
                 options: options,
                 context: context
             )
-
-            proxy = Resource(
-                name: "\(name)-https-proxy",
-                type: "gcp:compute:TargetHttpsProxy",
-                properties: [
-                    "project": context.gcpProjectID,
-                    "name": tokenize(context.gcpStage, name, "https-proxy", maxLength: 63),
-                    "urlMap": urlMap.id,
-                    "sslCertificates": [certificate.id],
-                    "quicOverride": "ENABLE",
-                ],
-                options: options,
-                context: context
-            )
-
-            address = Resource(
-                name: "\(name)-address",
-                type: "gcp:compute:GlobalAddress",
-                properties: [
-                    "project": context.gcpProjectID,
-                    "name": tokenize(context.gcpStage, name, "address", maxLength: 63),
-                    "addressType": "EXTERNAL",
-                    "ipVersion": "IPV4",
-                ],
-                options: options,
-                context: context
-            )
-
-            forwardingRule = Resource(
-                name: name,
-                type: "gcp:compute:GlobalForwardingRule",
-                properties: [
-                    "project": context.gcpProjectID,
-                    "name": tokenize(context.gcpStage, name, maxLength: 63),
-                    "target": proxy.id,
-                    "ipAddress": address.output.keyPath("address"),
-                    "ipProtocol": "TCP",
-                    "portRange": "443",
-                    "loadBalancingScheme": "EXTERNAL_MANAGED",
-                ],
-                options: options,
-                context: context
-            )
-
-            dnsRecord = domainName.dns.createRecord(
-                type: .a,
-                name: domainName.hostname,
-                target: address.output.keyPath("address"),
-                ttl: .seconds(300)
-            )
+            certificate = frontend.certificate
+            proxy = frontend.proxy
+            address = frontend.address
+            forwardingRule = frontend.forwardingRule
+            dnsRecord = frontend.dnsRecord
         }
     }
 }
@@ -332,11 +227,11 @@ extension GCP.CDN {
             )
         }
 
-        fileprivate var isDefault: Bool {
+        var isDefault: Bool {
             path == "*" || path == "/*"
         }
 
-        fileprivate var urlMapPath: String {
+        var urlMapPath: String {
             guard isDefault == false, path.hasSuffix("/*") == false else {
                 return path
             }

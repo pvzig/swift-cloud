@@ -7,9 +7,9 @@ extension Provider {
     ) -> Self {
         return .init(
             plugin: .vercel,
-            configuration: [
-                "apiToken": apiToken,
-                "team": team,
+            settings: [
+                "apiToken": .secret(apiToken),
+                "team": .plaintext(team),
             ],
             dependencies: []
         )
@@ -30,7 +30,7 @@ extension Vercel {
                 name: name,
                 type: "pulumi:providers:vercel",
                 properties: [
-                    "apiToken": apiToken,
+                    "apiToken": context.store.projectSecret(apiToken, owner: "vercel:\(name)", property: "apiToken"),
                     "team": team,
                 ],
                 options: nil,

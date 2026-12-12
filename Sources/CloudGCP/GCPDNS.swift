@@ -12,16 +12,15 @@ extension GCP {
             context: Context = .current
         ) {
             self.zoneName = zoneName
-            let projectID =
-                (options?.provider as? GCP.Provider)?.projectID
-                ?? context.gcpProjectID
-            zone = Resource(
+            let projectID = GCP.projectID(options: options, context: context)
+            zone = Resource.shared(
                 name: name,
                 type: "gcp:dns:ManagedZone",
                 properties: nil,
                 options: options,
                 context: context,
-                existingId: "projects/\(projectID)/managedZones/\(name)"
+                existingId: "projects/\(projectID)/managedZones/\(name)",
+                providerScope: projectID
             )
         }
 
@@ -36,10 +35,24 @@ extension GCP {
                 type: type,
                 name: name,
                 ttl: ttl,
-                records: [target],
+                // Cloud DNS requires hostnames in record data to be fully qualified.
+                records: [type.hasHostnameData ? fullyQualified(target, type: type) : target],
                 options: zone.options,
                 context: zone.context
             )
+        }
+
+        private func fullyQualified(_ hostname: any Input<String>, type: DNSRecordType) -> any Input<String> {
+            if let literal = hostname as? String {
+                return literal.hasSuffix(".") ? literal : "\(literal)."
+            }
+            let trimmed = Strings.trimSuffix(
+                hostname,
+                suffix: ".",
+                name: "\(zone.chosenName)-\(digest(hostname, type))-record-target",
+                context: zone.context
+            ).result
+            return "\(trimmed)." as Output<String>
         }
 
         public func createAlias(
@@ -48,6 +61,18 @@ extension GCP {
             ttl: Duration
         ) -> DNSProviderRecord {
             createRecord(type: .cname, name: name, target: target, ttl: ttl)
+        }
+    }
+}
+
+extension DNSRecordType {
+    /// Whether record data for this type is a single hostname.
+    fileprivate var hasHostnameData: Bool {
+        switch self {
+        case .cname, .ns, .ptr:
+            true
+        default:
+            false
         }
     }
 }

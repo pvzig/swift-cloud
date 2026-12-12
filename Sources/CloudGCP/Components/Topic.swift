@@ -30,7 +30,7 @@ extension GCP {
                 name: name,
                 type: "gcp:pubsub:Topic",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, maxLength: 255),
                     "messageRetentionDuration": messageRetention.map {
                         $0.protobufString
@@ -77,26 +77,18 @@ extension GCP.Topic {
             name: "\(topic.chosenName)-publisher-\(bindingName)",
             type: "gcp:pubsub:TopicIAMMember",
             properties: [
-                "project": topic.context.gcpProjectID,
+                "project": topic.gcpProjectID,
                 "topic": name,
                 "role": GCP.IAMRole.pubSubPublisher.rawValue,
                 "member": member,
             ],
-            options: topic.options,
+            options: GCP.derivedOptions(topic.options),
             context: topic.context
         )
     }
 }
 
 extension GCP.Topic: GCPLinkable {
-    public var actions: [String] {
-        [GCP.IAMRole.pubSubPublisher.rawValue]
-    }
-
-    public var resources: [Output<String>] {
-        [topic.id]
-    }
-
     public var properties: LinkProperties? {
         .init(
             type: "topic",
@@ -104,6 +96,7 @@ extension GCP.Topic: GCPLinkable {
             properties: [
                 "name": name,
                 "id": id,
+                "project": topic.gcpProjectID,
             ]
         )
     }

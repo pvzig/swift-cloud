@@ -12,21 +12,25 @@ extension AWS {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            resource = Resource(
-                name: name,
-                type: "aws:ecr:Repository",
-                properties: [
-                    "forceDelete": forceDelete
-                ],
-                options: options,
-                context: context
-            )
+            self.init(
+                repository: Resource(
+                    name: name,
+                    type: "aws:ecr:Repository",
+                    properties: [
+                        "forceDelete": forceDelete
+                    ],
+                    options: options,
+                    context: context
+                ))
+        }
 
-            _ = Resource(
-                name: "\(name)-lifecycle-policy",
+        private init(repository: Resource) {
+            resource = repository
+            _ = Resource.shared(
+                name: "\(repository.chosenName)-lifecycle-policy",
                 type: "aws:ecr:LifecyclePolicy",
                 properties: [
-                    "repository": resource.output.keyPath("name"),
+                    "repository": repository.name,
                     "policy": """
                     {
                         "rules": [{
@@ -45,19 +49,23 @@ extension AWS {
                     }
                     """,
                 ],
-                options: options,
-                context: context
+                options: repository.options,
+                context: repository.context
             )
         }
     }
 }
 
 extension AWS.ImageRepository {
-    public static func shared(options: Resource.Options? = nil) -> Self {
+    public static func shared(options: Resource.Options? = nil, context: Context = .current) -> Self {
         let suffix = options?.provider.map { $0.resource.chosenName } ?? ""
-        return AWS.ImageRepository(
-            "shared-image-repository-\(suffix)",
-            options: .provider(options?.provider)
-        )
+        return .init(
+            repository: .shared(
+                name: "shared-image-repository-\(suffix)",
+                type: "aws:ecr:Repository",
+                properties: ["forceDelete": true],
+                options: .provider(options?.provider),
+                context: context
+            ))
     }
 }

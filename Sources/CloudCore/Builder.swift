@@ -2,8 +2,24 @@ import Foundation
 import RegexBuilder
 
 public struct Builder: Sendable {
-    public enum BuildError: Error {
+    public enum BuildError: Error, CustomStringConvertible {
         case invalidSwiftVersion
+        /// The toolchain only builds for Amazon Linux 2023, but the target runs
+        /// on Amazon Linux 2.
+        case amazonLinux2Unsupported(swiftVersion: String)
+
+        public var description: String {
+            switch self {
+            case .invalidSwiftVersion:
+                "Unable to read the Swift version from `swift --version`."
+            case .amazonLinux2Unsupported(let swiftVersion):
+                """
+                Swift \(swiftVersion) only builds for Amazon Linux 2023, so its binaries do not \
+                start on Amazon Linux 2. Use an Amazon Linux 2023 runtime (.al2023) or build \
+                with the static Linux SDK (.staticLinuxSDK).
+                """
+            }
+        }
     }
 
     public let binaryen: Binaryen.Client
@@ -32,10 +48,18 @@ extension Builder {
 }
 
 extension Builder {
-    public func buildAmazonLinux(targetName: String, architecture: Architecture = .current, buildOptions: BuildOptions = []) async throws {
+    /// - Parameter runsOnAmazonLinux2: Whether the binary is deployed to an
+    ///   Amazon Linux 2 runtime, which a toolchain that only builds for Amazon
+    ///   Linux 2023 cannot target.
+    public func buildAmazonLinux(
+        targetName: String,
+        architecture: Architecture = .current,
+        buildOptions: BuildOptions = [],
+        runsOnAmazonLinux2: Bool = false
+    ) async throws {
         var flags = ["--static-swift-stdlib"]
         if buildOptions.contains(.stripSymbols) {
-            flags += ["-Xlinker", "-s"] // strip symbols
+            flags += ["-Xlinker", "-s"]  // strip symbols
         }
 
         if isAmazonLinux() {
@@ -45,21 +69,10 @@ extension Builder {
             )
         } else {
             let swiftVersion = try await currentSwiftVersion()
-            let imageName: String
-            switch swiftVersion {
-            case "5.10":
-                imageName = "swift:5.10-amazonlinux2"
-            case "6.0":
-                imageName = "swift:6.0-amazonlinux2"
-            case "6.1":
-                imageName = "swift:6.1-amazonlinux2"
-            case "6.2":
-                imageName = "swift:6.2-amazonlinux2"
-            case "6.3":
-                imageName = "swift:6.3-amazonlinux2"
-            default:
-                fatalError("Unsupported Swift version: \(swiftVersion)")
-            }
+            let imageName = try Self.amazonLinuxImageName(
+                swiftVersion: swiftVersion,
+                runsOnAmazonLinux2: runsOnAmazonLinux2
+            )
             try await buildDocker(
                 targetName: targetName,
                 architecture: architecture,
@@ -68,10 +81,32 @@ extension Builder {
             )
         }
     }
+
+    /// The `swift` image that builds a binary for Amazon Linux.
+    ///
+    /// Swift 6.4 ships no Amazon Linux 2 image; Amazon Linux 2 reached end of
+    /// life in July 2026. A binary built on Amazon Linux 2023 links a newer
+    /// glibc than Amazon Linux 2 provides and fails to start there, so that
+    /// combination is rejected instead of deployed.
+    static func amazonLinuxImageName(swiftVersion: String, runsOnAmazonLinux2: Bool) throws -> String {
+        switch swiftVersion {
+        case "5.10", "6.0", "6.1", "6.2", "6.3":
+            return "swift:\(swiftVersion)-amazonlinux2"
+        case "6.4":
+            guard runsOnAmazonLinux2 == false else {
+                throw BuildError.amazonLinux2Unsupported(swiftVersion: swiftVersion)
+            }
+            return "swift:6.4-amazonlinux2023"
+        default:
+            fatalError("Unsupported Swift version: \(swiftVersion)")
+        }
+    }
 }
 
 extension Builder {
-    public func buildStaticLinux(targetName: String, architecture: Architecture = .current, buildOptions: BuildOptions = []) async throws {
+    public func buildStaticLinux(
+        targetName: String, architecture: Architecture = .current, buildOptions: BuildOptions = []
+    ) async throws {
         let swiftSDK: String
         switch architecture {
         case .arm64:
@@ -82,7 +117,7 @@ extension Builder {
 
         var flags = ["--swift-sdk", swiftSDK]
         if buildOptions.contains(.stripSymbols) {
-            flags += ["-Xlinker", "-s"] // strip symbols
+            flags += ["-Xlinker", "-s"]  // strip symbols
         }
 
         try await buildNative(
@@ -107,6 +142,8 @@ extension Builder {
             imageName = "swift:6.2-noble"
         case "6.3":
             imageName = "swift:6.3-noble"
+        case "6.4":
+            imageName = "swift:6.4-noble"
         default:
             fatalError("Unsupported Swift version: \(swiftVersion)")
         }
@@ -126,6 +163,7 @@ extension Builder {
         let imageName: String
         let flags: [String]
         let pre: String
+        var post = ":"
         switch swiftVersion {
         case "5.10":
             imageName = "ghcr.io/swiftwasm/swift:5.10-focal"
@@ -146,6 +184,20 @@ extension Builder {
             flags = ["--swift-sdk", "wasm32-unknown-wasi"]
             pre =
                 "swift sdk install https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.2-RELEASE/swift-wasm-6.2-RELEASE-wasm32-unknown-wasip1.artifactbundle.zip --checksum f206a9ff2352f726d88a59d2241b9581264326471265229b7ffd133d2593b92b"
+        case "6.4":
+            // The official Swift SDK for Wasm must match the toolchain exactly, and
+            // is selected by its ID rather than its wasm32-unknown-wasip1 triple.
+            imageName = "swift:6.4.0"
+            flags = ["--swift-sdk", "swift-6.4.0-RELEASE_wasm"]
+            pre =
+                "swift sdk install https://download.swift.org/swift-6.4.0-release/wasm-sdk/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE_wasm.artifactbundle.tar.gz --checksum f07b7be3c586d92d7a07051fc6d303b87ebea67eadc40640ba59d5a8b79aa86d"
+            // Products land in the SDK's wasip1 directory; copy them to the
+            // directory the rest of Swift Cloud reads.
+            post = wasmCopyCommand(
+                targetName: targetName,
+                from: "wasm32-unknown-wasip1",
+                to: architecture.swiftBuildWasmDirectory
+            )
         default:
             fatalError("Unsupported Swift version: \(swiftVersion)")
         }
@@ -153,7 +205,8 @@ extension Builder {
             targetName: targetName,
             imageName: imageName,
             flags: flags,
-            pre: pre
+            pre: pre,
+            post: post
         )
         let binaryPath = "\(Context.buildDirectory)/\(architecture.swiftBuildWasmDirectory)/release/\(targetName).wasm"
         try await binaryen.optimize(input: binaryPath, output: binaryPath)
@@ -161,17 +214,33 @@ extension Builder {
 }
 
 extension Builder {
+    /// Swift 6.4 defaults to the Swift Build backend, which writes products to
+    /// `.build/out/Products/<configuration>-<platform>` instead of
+    /// `.build/<triple>/<configuration>`. Every Dockerfile and package step reads
+    /// the triple layout, so builds select the native build system, which every
+    /// supported toolchain provides.
+    static let buildSystemFlags = ["--build-system", "native"]
+
+    private func wasmCopyCommand(targetName: String, from source: String, to destination: String) -> String {
+        "mkdir -p .build/\(destination)/release && cp .build/\(source)/release/\(targetName).wasm .build/\(destination)/release/"
+    }
+
     private func buildNative(targetName: String, flags: [String]) async throws {
         let spinner = UI.spinner(label: #"Building target "\#(targetName)""#)
         defer { spinner.stop() }
 
+        var environment = Files.currentEnvironment()
+        if Files.fileExists(atPath: SDKResources.sourcePath) {
+            environment[SDKResources.environmentKey] = SDKResources.sourcePath
+        }
         try await shellOut(
             to: .name("swift"),
             arguments: [
                 "build",
                 "-c", "release",
                 "--product", targetName,
-            ] + flags,
+            ] + Self.buildSystemFlags + flags,
+            environment: environment,
             onEvent: { spinner.push($0.string()) }
         )
     }
@@ -181,14 +250,22 @@ extension Builder {
         architecture: Architecture = .current,
         imageName: String,
         flags: [String],
-        pre: String = ":"
+        pre: String = ":",
+        post: String = ":"
     ) async throws {
         let spinner = UI.spinner(label: #"Building target "\#(targetName)""#)
         defer { spinner.stop() }
 
-        let buildCommand = "swift build -c release --product \(targetName) \(flags.joined(separator: " "))"
+        let buildCommand =
+            "swift build -c release --product \(targetName) \((Self.buildSystemFlags + flags).joined(separator: " "))"
         spinner.push(buildCommand)
 
+        let sdkEnvironment =
+            Files.fileExists(atPath: SDKResources.sourcePath)
+            ? [
+                "--env",
+                "\(SDKResources.environmentKey)=/workspace/\(SDKResources.relativeDirectory)/\(SDKResources.filename)",
+            ] : []
         try await shellOut(
             to: .name("docker"),
             arguments: [
@@ -197,9 +274,10 @@ extension Builder {
                 "--rm",
                 "-v", "\(Files.currentDirectoryPath()):/workspace",
                 "-w", "/workspace",
+            ] + sdkEnvironment + [
                 imageName,
                 "bash", "-cl",
-                "\(pre) && \(buildCommand)",
+                "\(pre) && \(buildCommand) && \(post)",
             ],
             onEvent: { spinner.push($0.string()) }
         )

@@ -2,8 +2,15 @@ private import Command
 import Foundation
 import Subprocess
 
-public enum ShellError: Error, Sendable {
+public enum ShellError: Error, Sendable, CustomStringConvertible {
     case terminated(errorCode: Int32, stderr: String)
+
+    public var description: String {
+        switch self {
+        case .terminated(let code, let diagnostic):
+            diagnostic.isEmpty ? "Command exited with status \(code)." : diagnostic
+        }
+    }
 }
 
 public enum ShellEvent: Sendable {
@@ -29,8 +36,8 @@ public enum ShellEvent: Sendable {
     }
 }
 
-public extension StringProtocol {
-    var isWarning: Bool {
+extension StringProtocol {
+    public var isWarning: Bool {
         localizedCaseInsensitiveContains("warning: ")
     }
 }

@@ -35,7 +35,7 @@ extension GCP {
                 name: "\(zone.zone.chosenName)-\(name)-\(type)-record",
                 type: "gcp:dns:RecordSet",
                 properties: [
-                    "project": context.gcpProjectID,
+                    "project": GCP.projectID(options: options ?? zone.zone.options, context: context),
                     "managedZone": zone.zone.name,
                     "name": "\(fqdn)." as Output<String>,
                     "type": type,

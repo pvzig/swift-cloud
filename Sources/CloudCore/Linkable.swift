@@ -1,33 +1,11 @@
-public protocol Linkable {
-    associatedtype NameType: Input<String>
-    var name: NameType { get }
-
+/// A link that supplies an AWS IAM policy to a role-bearing workload.
+public protocol Linkable: LinkMetadataProvider {
     var effect: String { get }
 
     var actions: [String] { get }
 
     associatedtype ResourceType: Input<String>
     var resources: [ResourceType] { get }
-
-    var properties: LinkProperties? { get }
-}
-
-public struct LinkProperties: Sendable {
-    public let type: any Input<String>
-
-    public let name: any Input<String>
-
-    public let properties: [String: any Input<String>]
-
-    public init(type: any Input<String>, name: any Input<String>, properties: [String: any Input<String>]) {
-        self.type = type
-        self.name = name
-        self.properties = properties
-    }
-
-    func environmentKey(_ key: String) -> String {
-        return Environment.key(from: "\(type) \(name) \(key)")
-    }
 }
 
 extension Linkable {
@@ -37,20 +15,6 @@ extension Linkable {
 
     public var actions: [String] {
         ["*"]
-    }
-
-    public var properties: LinkProperties? {
-        nil
-    }
-
-    public var environmentVariables: [String: any Input<String>] {
-        guard let properties else {
-            return [:]
-        }
-
-        return properties.properties.reduce(into: [:]) {
-            $0[properties.environmentKey($1.key)] = $1.value
-        }
     }
 }
 
@@ -78,7 +42,15 @@ public protocol RoleProvider {
 extension RoleProvider {
     @discardableResult
     public func link(_ linkable: any Linkable) -> Self {
-        let _ = Resource(
+        // A subscription may link its source before a caller explicitly links
+        // it again. Match the grant as well as its name so two different custom
+        // policies with the same name cannot silently select the first policy.
+        let grantIdentity = [
+            [role.resource.options?.provider?.output.description ?? "", role.id.description, linkable.effect],
+            linkable.actions.sorted(),
+            linkable.resources.map(\.description).sorted(),
+        ]
+        _ = Resource.shared(
             name: "\(name)-\(linkable.name)-role-policy",
             type: "aws:iam:RolePolicy",
             properties: [
@@ -86,7 +58,8 @@ extension RoleProvider {
                 "policy": linkable.policy,
             ],
             options: role.resource.options,
-            context: role.resource.context
+            context: role.resource.context,
+            providerScope: String(reflecting: grantIdentity)
         )
 
         if let self = self as? EnvironmentProvider {
@@ -130,13 +103,5 @@ extension Linkable {
     @discardableResult
     public func linkTo(_ providers: any RoleProvider...) -> Self {
         return linkTo(providers)
-    }
-
-    /// Links the current resource to the current context,
-    /// ensuring it is written to the CloudSDK resources.
-    @discardableResult
-    public func linked(context: Context = .current) -> Self {
-        context.store.track(self)
-        return self
     }
 }

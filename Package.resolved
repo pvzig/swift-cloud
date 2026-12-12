@@ -1,13 +1,13 @@
 {
-  "originHash" : "41922134263dd779345d2918680a51a1295acfe8fb44987de3002ff8165ab856",
+  "originHash" : "034adbfe5581a8ea3d36f21f7b9c2be5e62be1e2af4e00fc2d5fb7e9f00c44cd",
   "pins" : [
     {
       "identity" : "async-http-client",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/swift-server/async-http-client",
       "state" : {
-        "revision" : "b2faff932b956df50668241d14f1b42f7bae12b4",
-        "version" : "1.30.0"
+        "revision" : "4c005f955e83f888d5616e579717a36d2dfc6301",
+        "version" : "1.36.2"
       }
     },
     {
@@ -29,12 +29,57 @@
       }
     },
     {
+      "identity" : "google-cloud-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pvzig/google-cloud-swift",
+      "state" : {
+        "revision" : "f2902cbe9bb0d269e4b399c991dbd4a48e281ebc",
+        "version" : "0.1.0"
+      }
+    },
+    {
+      "identity" : "grpc-swift-2",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/grpc/grpc-swift-2.git",
+      "state" : {
+        "revision" : "ac33066eb6edb1a21a6ca172ea8184a9b06f3cc7",
+        "version" : "2.4.3"
+      }
+    },
+    {
+      "identity" : "grpc-swift-nio-transport",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/grpc/grpc-swift-nio-transport.git",
+      "state" : {
+        "revision" : "ff4420d7c33cc998a590b0761630d67f76bc291e",
+        "version" : "2.10.0"
+      }
+    },
+    {
+      "identity" : "grpc-swift-protobuf",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/grpc/grpc-swift-protobuf.git",
+      "state" : {
+        "revision" : "176c5a434fd76f6f479848d1a8f7d44967534168",
+        "version" : "2.4.1"
+      }
+    },
+    {
       "identity" : "jmespath.swift",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jmespath/jmespath.swift.git",
       "state" : {
         "revision" : "3877a5060e85ae33e3b9fe51ab581784f65ec80e",
         "version" : "1.0.3"
+      }
+    },
+    {
+      "identity" : "jwt-kit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/vapor/jwt-kit.git",
+      "state" : {
+        "revision" : "1b55c7529eff82cd9fa907e67a539404459a02e6",
+        "version" : "5.7.1"
       }
     },
     {
@@ -87,8 +132,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-async-algorithms.git",
       "state" : {
-        "revision" : "2773d4125311133a2f705ec374c363a935069d45",
-        "version" : "1.1.0"
+        "revision" : "9d349bcc328ac3c31ce40e746b5882742a0d1272",
+        "version" : "1.1.3"
       }
     },
     {
@@ -119,6 +164,15 @@
       }
     },
     {
+      "identity" : "swift-configuration",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-configuration.git",
+      "state" : {
+        "revision" : "3533f65d3e36dcdffc91ce34ef4d3c9c1887fd4b",
+        "version" : "1.2.1"
+      }
+    },
+    {
       "identity" : "swift-crypto",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-crypto",
@@ -134,6 +188,150 @@
       "state" : {
         "revision" : "baa932c1336f7894145cbaafcd34ce2dd0b77c97",
         "version" : "1.3.1"
+      }
+    },
+    {
+      "identity" : "swift-extras-base64",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swift-extras/swift-extras-base64",
+      "state" : {
+        "revision" : "c803790ffc55c4b4f297f52ee6fbd5b0b3d046ef",
+        "version" : "1.2.0"
+      }
+    },
+    {
+      "identity" : "swift-google-api",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-api",
+      "state" : {
+        "revision" : "c123425e1ef3ec24ea9ad48021692390c72d4971",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-auth",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-auth",
+      "state" : {
+        "revision" : "b268b555ad3eb781fcaec3d63633c50318846b4e",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-cloud-location",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-cloud-location",
+      "state" : {
+        "revision" : "d5b628a661bcd458f5b05d48eb30537512b2c672",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-cloud-run-v2",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-cloud-run-v2",
+      "state" : {
+        "revision" : "7a463ef565a82844494a7159d3c8175a4591dc1c",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-cloud-secretmanager-v1",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-cloud-secretmanager-v1",
+      "state" : {
+        "revision" : "9ebcd6c96d097796d26ea164e80083c0f67b9ca7",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-cloud-storage",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-cloud-storage",
+      "state" : {
+        "revision" : "467f710163eaf00da40c720e1c8fef5d97c74d92",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-cloud-tasks-v2",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-cloud-tasks-v2",
+      "state" : {
+        "revision" : "3beee790ee5418cfe0b486245dea28b64a3b0b56",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-gax",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-gax",
+      "state" : {
+        "revision" : "afb5f25d608802be848d0058fcd7cbc3fc1b32cc",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-gax-grpc",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-gax-grpc",
+      "state" : {
+        "revision" : "715cc5c27b019cd72105b45d233ab7deb0ef41b0",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-iam-v1",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-iam-v1",
+      "state" : {
+        "revision" : "891fe41ecc74b460f574e6a840d116038d8cf534",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-longrunning",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-longrunning",
+      "state" : {
+        "revision" : "1ea18cf531de35ded5683fe893ec9862522debb6",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-rpc",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-rpc",
+      "state" : {
+        "revision" : "c8e8e7f245089ec640ceaa01b9c33798871a8110",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-type",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-type",
+      "state" : {
+        "revision" : "aac954076f84364dc6112b6bec79281bfda5b90f",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-wkt",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-wkt",
+      "state" : {
+        "revision" : "ba7519a84676e1a9dd9fdd113a2dd31ea8a5d4bd",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-google-wkt-convert",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/googleapis/swift-google-wkt-convert",
+      "state" : {
+        "revision" : "5a1fbb5935bdf37643de896597ca5dc44b25f130",
+        "version" : "0.4.0"
       }
     },
     {
@@ -159,8 +357,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-log.git",
       "state" : {
-        "revision" : "ce592ae52f982c847a4efc0dd881cc9eb32d29f2",
-        "version" : "1.6.4"
+        "revision" : "9c6fb14227f55d8f711ce3847dc2f419fb0ecacb",
+        "version" : "1.15.1"
       }
     },
     {
@@ -177,8 +375,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-nio.git",
       "state" : {
-        "revision" : "3eea09220e07d34ace722221cbda90306f48c86c",
-        "version" : "2.90.1"
+        "revision" : "21de5f08c1a166a6dd293d0e587ad977bf8dac5d",
+        "version" : "2.103.0"
       }
     },
     {
@@ -195,8 +393,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-nio-http2.git",
       "state" : {
-        "revision" : "c2ba4cfbb83f307c66f5a6df6bb43e3c88dfbf80",
-        "version" : "1.39.0"
+        "revision" : "0f3e54e29c944c2e835ad52159da7d9e1c94ac69",
+        "version" : "1.46.0"
       }
     },
     {
@@ -224,6 +422,15 @@
       "state" : {
         "revision" : "0c0290ff6b24942dadb83a929ffaaa1481df04a2",
         "version" : "1.1.1"
+      }
+    },
+    {
+      "identity" : "swift-protobuf",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-protobuf.git",
+      "state" : {
+        "revision" : "55d7a1cc5666b85c13464aea1c4b4a90feccb4c8",
+        "version" : "1.38.1"
       }
     },
     {
