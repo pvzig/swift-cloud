@@ -1,5 +1,5 @@
 extension Pulumi {
-    public struct Plugin: Sendable {
+    public struct Plugin: Sendable, Hashable {
         public let name: String
         public let version: String
         public let repo: String
@@ -64,6 +64,15 @@ extension Pulumi.Plugin {
         name: "gcp",
         version: "9.33.0",
         repo: "pulumi/pulumi-gcp"
+    )
+
+    // 8.39 omits a zero manualInstanceCount. 9.33 sends it even for
+    // automatic pools, which the Cloud Run API rejects. Recheck both
+    // automatic scaling and manual zero when updating the GCP plugin.
+    package static let gcpAutomaticWorker = Pulumi.Plugin(
+        name: gcp.name,
+        version: "8.39.0",
+        repo: gcp.repo
     )
 
     // https://github.com/pulumi/pulumi-random

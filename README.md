@@ -667,15 +667,41 @@ let worker = GCP.CloudRunWorkerPool(
     "events-worker",
     image: image.reference,
     serviceAccount: runtimeIdentity,
-    scaling: .manual(instanceCount: 1)
+    scaling: .automatic(minimumInstances: 1, maximumInstances: 4)
 ).link(subscription)
 ```
 
-Use `.manual(instanceCount: 0)` to stop workers without removing the pool.
-The pinned Pulumi GCP provider sends a manual instance count even for
-[automatic scaling](https://docs.cloud.google.com/run/docs/configuring/workerpools/cpu-autoscaling).
-Cloud Run rejects that combination. Changing the pool to automatic scaling
-outside Pulumi can also cause later updates to fail after a refresh.
+[Cloud Run CPU autoscaling](https://docs.cloud.google.com/run/docs/configuring/workerpools/cpu-autoscaling)
+is in Preview. It targets 60% CPU utilization and keeps at least one instance
+running. Set a maximum to bound costs. A worker waiting on I/O can have a
+growing queue while CPU usage stays low. For fixed capacity, omit `scaling`
+for one worker or pass `.manual(instanceCount: 0)` to pause the pool.
+
+You can mix both modes with the same `GCP.Provider`. On first use, Swift Cloud
+downloads and caches the prebuilt [Pulumi GCP 8.39.0 plugin](https://github.com/pulumi/pulumi-gcp/releases/tag/v8.39.0)
+for automatic pools. It omits the manual count that Cloud Run rejects in
+automatic mode. Other GCP resources and lookups stay on 9.33.0, which sends
+an explicit zero when you pause a worker.
+
+After deploying the example to stage `test`, check its mode, limits and
+readiness. When resuming a paused worker, Cloud Run can still be starting
+instances after the deployment command finishes.
+
+```sh
+gcloud run worker-pools describe test-events-worker \
+  --project=my-project --region=us-central1 \
+  --format='table(
+    metadata.annotations."run.googleapis.com/scalingMode":label=MODE,
+    metadata.annotations."run.googleapis.com/minScale":label=MIN,
+    metadata.annotations."run.googleapis.com/maxScale":label=MAX,
+    status.conditions.filter("type=Ready").extract("status").flatten():label=READY
+  )'
+```
+
+Once `READY` is `True`, verify scaling under load by comparing the Cloud Monitoring metrics
+`run.googleapis.com/container/cpu/utilizations` and
+`run.googleapis.com/container/instance_count` on the same worker pool revision.
+Allow time for the count to return to the minimum after load subsides.
 
 #### API Gateway
 
@@ -1041,12 +1067,13 @@ let nat = GCP.NATGateway(
 #### HTTPS Load Balancer
 
 This component places a global HTTPS load balancer, managed certificate, and
-DNS record in front of one Cloud Run service. The Cloud DNS zone must already
-exist, and the service must use `internalLoadBalancer` ingress so its `run.app`
-hostname cannot bypass the edge policy. Request logging is off by default; pass
+DNS record in front of one Cloud Run service. Use an existing public DNS zone
+and `internalLoadBalancer` ingress so the service's `run.app` hostname cannot
+bypass the edge policy. Request logging is off by default. Pass
 `requestLogging: .sampled(rate: 0.1)` to log a fraction of requests. Changing a
-literal hostname creates a new certificate before the old one is deleted, so the
-proxy is never left without one.
+literal hostname creates a new certificate before the old one is deleted.
+The new hostname can take time to serve HTTPS while Google validates DNS
+and distributes the certificate.
 
 ```swift
 let edgeService = GCP.CloudRunService(
@@ -1066,6 +1093,46 @@ let loadBalancer = GCP.HTTPSLoadBalancer(
     cdn: .enabled()
 )
 ```
+
+For a zone hosted on Cloudflare, include both providers in your `GCPProject`
+and supply a zone-scoped `CLOUDFLARE_API_TOKEN` with Zone Read and DNS Edit
+permissions to the deployment process.
+
+```swift
+var providers: [Provider] {
+    [.gcp(projectID: projectID, region: region), .cloudflare()]
+}
+```
+
+In `build()`, replace the `GCP.DNS` declaration with
+`let dns = Cloudflare.DNS(zoneName: "example.com")`. Both the load balancer
+and `GCP.CDN` create a [DNS-only A record](https://developers.cloudflare.com/dns/proxy-status/#dns-only-records)
+so clients and Google's certificate checks reach the Google frontend directly.
+Keep the record DNS-only for renewal.
+
+##### Verify a managed HTTPS certificate
+
+Use a public hostname with an A record pointing to the frontend's global
+IPv4 address. Check for stale AAAA records, DNS proxies and restrictive CAA
+records. [Google's issuance and propagation steps](https://docs.cloud.google.com/load-balancing/docs/ssl-certificates/google-managed-certs)
+can continue after deployment succeeds.
+
+From this checkout, run the read-only check against the deployed forwarding
+rule using an authenticated `gcloud` and curl 7.88+ with certificate support.
+For the example above deployed to stage `test`, run
+
+```sh
+SWIFT_CLOUD_GCP_TEST_PROJECT=my-project \
+SWIFT_CLOUD_GCP_TEST_HTTPS_RULE=test-backend-edge \
+SWIFT_CLOUD_GCP_TEST_HTTPS_HOST=api.example.com \
+swift test --filter liveHTTPSCertificate
+```
+
+The test follows the rule to its HTTPS proxy and certificate, checks both
+`ACTIVE` statuses, and verifies public DNS, TLS trust, hostname and the served
+leaf certificate. It checks once. Retry after provisioning or propagation
+finishes. It works for the single-certificate frontends created by both
+`GCP.HTTPSLoadBalancer` and `GCP.CDN`.
 
 #### CDN
 
@@ -1109,7 +1176,7 @@ categories, but it does not pretend that unlike services have identical APIs.
 
 | AWS surface | GCP surface | Coverage |
 | --- | --- | --- |
-| Web server, cluster, auto scaling | Cloud Run service and worker pool | Services support autoscaling. Worker pools use manual scaling. |
+| Web server, cluster, auto scaling | Cloud Run service and worker pool | Services support autoscaling. Worker pools support manual scaling and CPU autoscaling (Preview). |
 | Lambda and cron | Cloud Run job and Cloud Scheduler | Container workloads supported; no native Swift Cloud Functions runtime |
 | API Gateway routes | API Gateway OpenAPI or gRPC document | Supported with GCP-native configuration |
 | SQS queue | Cloud Tasks queue | Supported for HTTP task dispatch; applications create individual tasks |

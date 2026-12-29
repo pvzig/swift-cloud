@@ -77,20 +77,16 @@ extension GCP {
                 options: options,
                 context: context
             )
+            if case .automatic = scaling {
+                context.store.usePlugin(.gcpAutomaticWorker, insteadOf: .gcp, for: workerPool)
+            }
         }
     }
 }
 
 extension GCP.CloudRunWorkerPool {
     public enum Scaling: Sendable {
-        /// Cloud Run's preview requires at least one instance. Pulumi GCP
-        /// 9.33.0 also sends manualInstanceCount=0, which the API rejects
-        /// even when that field is omitted from the Swift definition.
-        @available(
-            *, deprecated,
-            message:
-                "Pulumi GCP cannot deploy automatic worker scaling. Use .manual(instanceCount:) until the provider supports it."
-        )
+        /// Scale on CPU utilization (Preview). At least one instance must stay running.
         case automatic(minimumInstances: Int = 1, maximumInstances: Int)
         case manual(instanceCount: Int)
 

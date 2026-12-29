@@ -82,9 +82,110 @@ struct CloudRunWorkloadTests {
         #expect(scaling["manualInstanceCount"] as? Int == 0)
         #expect(scaling["minInstanceCount"] == nil)
         #expect(scaling["maxInstanceCount"] == nil)
+        #expect(properties["launchStage"] as? String == nil)
+        let plugins = context.store.pluginsToInstall(for: context.project.providers)
+        #expect(plugins.filter { $0.name == "gcp" } == [.gcp])
+        #expect(worker.workerPool.pulumiDefinition.options?.version == nil)
         let template = try #require(properties["template"] as? [String: Any])
         #expect(template["serviceAccount"] as? String == "${testing-worker-identity-service-account.email}")
         #expect(worker.environment.values.keys.contains("BUCKET_WORK_ITEMS_NAME"))
+    }
+
+    @Test("Automatic workers share a published GCP plugin and only send automatic scaling fields")
+    func automaticWorkers() throws {
+        let context = makeContext()
+        let first = GCP.CloudRunWorkerPool(
+            "first", image: "test", scaling: .automatic(maximumInstances: 3), context: context)
+        let second = GCP.CloudRunWorkerPool(
+            "second", image: "test", scaling: .automatic(minimumInstances: 2, maximumInstances: 5), context: context)
+        for (worker, minimum, maximum) in [(first, 1, 3), (second, 2, 5)] {
+            let workerProperties = try properties(of: worker.workerPool)
+            #expect(workerProperties["launchStage"] as? String == "BETA")
+            let scaling = try #require(workerProperties["scaling"] as? [String: Any])
+            #expect(scaling["scalingMode"] as? String == "AUTOMATIC")
+            #expect(scaling["minInstanceCount"] as? Int == minimum)
+            #expect(scaling["maxInstanceCount"] as? Int == maximum)
+            #expect(scaling["manualInstanceCount"] == nil)
+            #expect(worker.workerPool.pulumiDefinition.options?.version == "8.39.0")
+        }
+        let plugins = context.store.pluginsToInstall(for: context.project.providers)
+        #expect(plugins.filter { $0.name == "gcp" } == [.gcp, .gcpAutomaticWorker])
+        #expect(Pulumi.Plugin.gcpAutomaticWorker.repo == Pulumi.Plugin.gcp.repo)
+        #expect(context.store.preparations.isEmpty)
+        #expect(context.store.builds.isEmpty)
+    }
+
+    @Test("The worker plugin never becomes the default for other resources or earlier lookups")
+    func mixedWorkerPlugins() throws {
+        let context = makeContext()
+        _ = GCP.getProject(context: context)
+        let manual = GCP.CloudRunWorkerPool(
+            "paused", image: "test", scaling: .manual(instanceCount: 0), context: context)
+        let automatic = GCP.CloudRunWorkerPool(
+            "automatic", image: "test", scaling: .automatic(maximumInstances: 2), context: context)
+        let bucket = GCP.Bucket("events", context: context)
+        let random = Random.Bytes("nonce", length: 16, context: context)
+        let resources = context.store.pulumiResources()
+        #expect(resources[automatic.workerPool.internalName]?.options?.version == "8.39.0")
+        #expect(resources[manual.workerPool.internalName]?.options?.version == Pulumi.Plugin.gcp.version)
+        #expect(resources[bucket.bucket.internalName]?.options?.version == Pulumi.Plugin.gcp.version)
+        #expect(resources[random.resource.internalName]?.options?.version == nil)
+        let lookup = try #require(variableDefinitions(in: context).values.first as? [String: Any])
+        let invoke = try #require(lookup["fn::invoke"] as? [String: Any])
+        let options = try #require(invoke["options"] as? [String: String])
+        #expect(options["version"] == Pulumi.Plugin.gcp.version)
+    }
+
+    @Test("An explicit provider keeps its project, region and zone when workers use different plugin versions")
+    func workerProviders() throws {
+        let context = makeContext()
+        let provider = GCP.Provider(
+            "west", projectID: "other", region: .usWest1, zone: "us-west1-b", context: context)
+        let identity = GCP.ServiceAccount("worker", options: .provider(provider), context: context)
+        let manual = GCP.CloudRunWorkerPool(
+            "paused", image: "test", scaling: .manual(instanceCount: 0), options: .provider(provider), context: context)
+        let workers = ["one", "two"].map {
+            GCP.CloudRunWorkerPool(
+                $0, image: "test", scaling: .automatic(maximumInstances: 2),
+                options: .provider(provider).protect(), context: context)
+        }
+        context.store.addDependencies([identity], to: workers[0].workerPool)
+        let providers = context.store.resources.filter { $0.type == "pulumi:providers:gcp" }
+        #expect(providers.count == 2)
+        #expect(context.store.pluginsToInstall(for: []) == [.gcp, .gcpAutomaticWorker])
+        let alternate = try #require(providers.first { $0.internalName != provider.resource.internalName })
+        let config = try properties(of: alternate)
+        #expect(config["project"] as? String == "other")
+        #expect(config["region"] as? String == "us-west1")
+        #expect(config["zone"] as? String == "us-west1-b")
+        #expect(alternate.pulumiDefinition.options?.version == "8.39.0")
+        #expect(provider.resource.pulumiDefinition.options?.version == Pulumi.Plugin.gcp.version)
+        #expect(manual.workerPool.pulumiDefinition.options?.provider?.description == provider.output.description)
+        for worker in workers {
+            let fields = try properties(of: worker.workerPool)
+            #expect(fields["project"] as? String == "other")
+            #expect(fields["location"] as? String == "us-west1")
+            let options = try #require(worker.workerPool.pulumiDefinition.options)
+            #expect(options.provider?.description == alternate.output.description)
+            #expect(options.protect == true)
+        }
+        #expect(
+            workers[0].workerPool.pulumiDefinition.options?.dependsOn?.first?.description == identity.output.description
+        )
+    }
+
+    @Test("Automatic worker pools require a positive, ordered range")
+    func invalidWorkerScaling() async {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunWorkerPool(
+                "worker", image: "test", scaling: .automatic(minimumInstances: 0, maximumInstances: 1),
+                context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunWorkerPool(
+                "worker", image: "test", scaling: .automatic(minimumInstances: 2, maximumInstances: 1),
+                context: makeContext())
+        }
     }
 
     @Test("Jobs and worker pools require 512 MiB for always-allocated CPU")

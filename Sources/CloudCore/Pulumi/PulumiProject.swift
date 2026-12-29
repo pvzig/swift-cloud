@@ -52,6 +52,7 @@ extension Pulumi {
                 public var dependsOn: [Output<Any>]?
                 public var protect: Bool?
                 public var provider: Output<Any>?
+                public var version: String?
             }
             public struct Lookup: Encodable {
                 public var id: String

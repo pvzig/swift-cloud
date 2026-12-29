@@ -1,3 +1,4 @@
+import CloudCloudflare
 import Testing
 
 @testable import CloudCore
@@ -44,6 +45,25 @@ struct EdgeTests {
         // Request logging is opt-in, matching Google's default.
         let logConfig = try #require(backend["logConfig"] as? [String: Any])
         #expect(logConfig["enable"] as? Bool == false)
+    }
+
+    @Test("Cloudflare publishes the Google CDN address without proxying certificate validation")
+    func cloudflareDNS() throws {
+        let context = makeContext()
+        try Context.$current.withValue(context) {
+            let service = GCP.CloudRunService("api", image: "test", ingress: .internalLoadBalancer)
+            let cdn = GCP.CDN(
+                "edge",
+                origins: .cloudRun(service),
+                domainName: .init(hostname: "api.example.com", dns: .cloudflare(zoneName: "example.com"))
+            )
+            let record = try properties(type: "cloudflare:DnsRecord", in: context)
+            #expect(record["type"] as? String == "A")
+            #expect(record["content"] as? String == cdn.ipAddress.description)
+            #expect(record["proxied"] as? Bool == false)
+            #expect(record["ttl"] as? Int == 300)
+            #expect(!context.store.resources.contains { $0.type == "gcp:dns:RecordSet" })
+        }
     }
 
     @Test("Changing a hostname creates a new certificate instead of replacing one in use")

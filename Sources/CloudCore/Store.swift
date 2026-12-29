@@ -4,6 +4,12 @@ import Synchronization
 public final class Store: Sendable {
     public typealias Operation = @Sendable (Context) async throws -> Void
 
+    private struct PluginPin {
+        let primary: Pulumi.Plugin
+        let alternate: Pulumi.Plugin
+        var resources: Set<String> = []
+    }
+
     private struct State: Sendable {
         var resources: [String: Resource] = [:]
         var resourceOrder: [String] = []
@@ -13,6 +19,8 @@ public final class Store: Sendable {
         var builds: [Operation] = []
         var buildKeys: Set<String> = []
         var preparations: [Operation] = []
+        var pluginPins: [String: PluginPin] = [:]
+        var versionedProviders: [String: Resource] = [:]
         var environments: [Environment] = []
         var projectSecrets: [String: String] = [:]
         var outputs: [String: Output<String>] = [:]
@@ -30,6 +38,15 @@ public final class Store: Sendable {
     var links: [String: LinkProperties] { state.withLock { $0.links } }
 
     var projectSecrets: [String: String] { state.withLock { $0.projectSecrets } }
+
+    /// Pulumi YAML cannot discover multiple versions of the same plugin reliably.
+    /// Install both, even when the project uses only explicit provider resources.
+    func pluginsToInstall(for providers: [Provider]) -> [Pulumi.Plugin] {
+        let configured = providers.flatMap { [$0.plugin] + $0.dependencies }
+        let pins = state.withLock { $0.pluginPins.values.sorted { $0.primary.name < $1.primary.name } }
+        var seen = Set<Pulumi.Plugin>()
+        return (configured + pins.flatMap { [$0.primary, $0.alternate] }).filter { seen.insert($0).inserted }
+    }
 
     var projectSecretDefinitions: Pulumi.Project.Config? {
         let values = projectSecrets
@@ -122,7 +139,13 @@ public final class Store: Sendable {
     }
 
     func renderOptions(for resource: Resource) -> Resource.Options? {
-        state.withLock { $0.options[resource.internalName] ?? resource.options }
+        state.withLock { state in
+            var options = state.options[resource.internalName] ?? resource.options
+            if let provider = state.versionedProviders[resource.internalName] {
+                options?.provider = provider
+            }
+            return options
+        }
     }
 
     public func track(_ variable: any VariableProvider) {
@@ -155,5 +178,49 @@ public final class Store: Sendable {
 
     public func prepare(_ operation: @escaping Operation) {
         state.withLock { $0.preparations.append(operation) }
+    }
+
+    /// Pin an alternate release to selected resources. Pulumi YAML can use a lone
+    /// version constraint as the default for every resource in that package.
+    package func usePlugin(_ plugin: Pulumi.Plugin, insteadOf primary: Pulumi.Plugin, for resource: Resource) {
+        precondition(plugin.name == primary.name && resource.context.store === self)
+        // An explicit provider owns the plugin version. Share a versioned
+        // instance with its original configuration, leaving other users alone.
+        let provider = resource.options?.provider.map { original in
+            Resource.shared(
+                name: "\(original.resource.chosenName)-v\(plugin.version)",
+                type: original.resource.type,
+                properties: original.resource.properties,
+                options: nil,
+                context: resource.context,
+                dependsOn: [original]
+            )
+        }
+        state.withLock { state in
+            let key = plugin.name
+            if let pin = state.pluginPins[key] {
+                precondition(pin.alternate == plugin && pin.primary == primary)
+            } else {
+                state.pluginPins[key] = PluginPin(primary: primary, alternate: plugin)
+            }
+            state.pluginPins[key]?.resources.insert(resource.internalName)
+            if let provider {
+                state.pluginPins[key]?.resources.insert(provider.internalName)
+                state.versionedProviders[resource.internalName] = provider
+            }
+        }
+    }
+
+    func pluginVersion(for token: String, resourceName: String? = nil) -> String? {
+        state.withLock { state in
+            guard !state.pluginPins.isEmpty else { return nil }
+            let package =
+                token.hasPrefix("pulumi:providers:")
+                ? token.dropFirst("pulumi:providers:".count)
+                : token.prefix { $0 != ":" }
+            guard let pin = state.pluginPins[String(package)] else { return nil }
+            if let resourceName, pin.resources.contains(resourceName) { return pin.alternate.version }
+            return pin.primary.version
+        }
     }
 }

@@ -105,8 +105,9 @@ extension Command.RunCommand {
         try await client.configureProjectSecrets(context.store.projectSecrets)
 
         // Configure all providers
-        for provider in context.project.providers {
-            try await client.installPlugins([provider.plugin] + provider.dependencies)
+        let providers = context.project.providers
+        try await client.installPlugins(context.store.pluginsToInstall(for: providers))
+        for provider in providers {
             try await client.configure(provider)
         }
 

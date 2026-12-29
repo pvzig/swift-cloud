@@ -84,6 +84,7 @@ public struct Resource: Sendable {
 
     var pulumiDefinition: Pulumi.Project.Resource {
         let options = context.store.renderOptions(for: self)
+        let version = context.store.pluginVersion(for: type, resourceName: internalName)
         var dependencyNames = Set<String>()
         let dependencies = ((options?.dependsOn ?? []) + (dependsOn ?? [])).filter {
             dependencyNames.insert($0.resource.internalName).inserted
@@ -91,12 +92,13 @@ public struct Resource: Sendable {
         return .init(
             type: type,
             properties: properties,
-            options: dependencies.isEmpty && options == nil
+            options: dependencies.isEmpty && options == nil && version == nil
                 ? nil
                 : .init(
                     dependsOn: dependencies.isEmpty ? nil : dependencies.map { $0.output },
                     protect: options?.protect,
-                    provider: options?.provider?.output),
+                    provider: options?.provider?.output,
+                    version: version),
             get: existingId.map { .init(id: $0) }
         )
     }

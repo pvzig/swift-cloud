@@ -51,12 +51,24 @@ extension Variable {
         .init(
             name: name,
             definition: [
-                "fn::invoke": [
-                    "function": function,
-                    "arguments": arguments,
-                ]
+                "fn::invoke": Invocation(function: function, arguments: AnyEncodable(arguments), store: context.store)
             ],
             context: context
         )
+    }
+}
+
+/// Resolve the package version at render time, after all resources are known.
+private struct Invocation: Encodable {
+    let function: String
+    let arguments: AnyEncodable
+    let store: Store
+
+    func encode(to encoder: Encoder) throws {
+        var fields = ["function": AnyEncodable(function), "arguments": arguments]
+        if let version = store.pluginVersion(for: function) {
+            fields["options"] = ["version": version]
+        }
+        try fields.encode(to: encoder)
     }
 }

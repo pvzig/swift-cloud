@@ -21,7 +21,7 @@ let package = Package(
         .library(name: "TasksRuntime", targets: ["TasksRuntime"]),
         .library(name: "SecretsRuntime", targets: ["SecretsRuntime"]),
         .library(name: "RunRuntime", targets: ["RunRuntime"]),
-        .executable(name: "gcp", targets: ["GCPOperations"]),
+        .executable(name: "gcp", targets: ["GCPCommand"]),
         .library(name: "CloudVercel", targets: ["CloudVercel"]),
     ],
     dependencies: [
@@ -130,7 +130,8 @@ let package = Package(
                 .product(name: "GoogleLongRunning", package: "swift-google-longrunning"),
             ]
         ),
-        .executableTarget(
+        .executableTarget(name: "GCPCommand", dependencies: ["GCPOperations"]),
+        .target(
             name: "GCPOperations",
             dependencies: [
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
@@ -161,7 +162,7 @@ let package = Package(
         .testTarget(
             name: "CloudGCPTests",
             dependencies: [
-                "CloudCore", "CloudGCP",
+                "CloudCore", "CloudCloudflare", "CloudGCP",
                 .product(name: "GoogleCloudStorage", package: "swift-google-cloud-storage"),
                 .product(name: "GoogleGax", package: "swift-google-gax"),
             ]

@@ -93,8 +93,11 @@ equivalent.
 - Cloud Run limits CPU to 8 vCPUs across all containers in an instance.
   It validates memory per container and applies a 512 MiB instance
   minimum to always-allocated CPU, jobs, and workers. Worker pools support
-  manual scaling, including zero. Automatic worker scaling is deprecated
-  because Pulumi GCP 9.33.0 sends a conflicting manual count.
+  manual scaling, including zero, and preview CPU autoscaling with positive,
+  ordered limits. Automatic pools use the BETA launch stage and the published
+  Pulumi GCP 8.39.0 plugin to omit the conflicting manual count. Scope this
+  version to automatic pools, including those with an explicit provider.
+  Keep other GCP resources and lookups on 9.33.0 so manual zero still works.
 - Serverless network endpoint groups must be co-located with their Cloud Run
   service, so the edge components read the service's own location instead of
   assuming the project default region.
@@ -294,7 +297,7 @@ clients rather than a generic deployment escape hatch.
 
 | AWS category | GCP implementation | Status |
 | --- | --- | --- |
-| WebServer, Cluster, AutoScaling | CloudRunService, CloudRunWorkerPool | Service autoscaling and manual worker scaling |
+| WebServer, Cluster, AutoScaling | CloudRunService, CloudRunWorkerPool | Service autoscaling, manual worker scaling and preview worker CPU autoscaling |
 | Function, Cron | CloudRunJob, SchedulerJob | Container equivalent; native functions are a platform gap |
 | APIGateway | APIGateway | Covered with OpenAPI/gRPC configuration |
 | Queue | TaskQueue | Covered with GCP-native HTTP dispatch semantics |
@@ -334,6 +337,11 @@ SWIFT_CLOUD_GCP_TEST_PROJECT=YOUR_PROJECT_ID swift test --filter liveMissingHome
 
 The test verifies bucket ownership and reads a random absent object. It
 does not bootstrap a bucket or create a passphrase.
+
+For a deployed HTTPS load balancer or CDN, run the [live certificate
+check](README.md#verify-a-managed-https-certificate) with a public hostname.
+Certificate creation alone does not establish that clients can reach the
+intended forwarding rule and verify the newly issued certificate.
 
 ## Status
 
