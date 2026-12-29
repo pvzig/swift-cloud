@@ -6,8 +6,9 @@ extension Pulumi {
             public struct Resource: Codable, Sendable {
                 public let urn: String
                 public let type: String
-                public let created: Date
-                public let modified: Date
+                /// Pulumi omits lifecycle timestamps for external resources read with `get`.
+                public let created: Date?
+                public let modified: Date?
                 public let outputs: [String: AnyCodable]?
             }
 

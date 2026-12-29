@@ -26,7 +26,7 @@ struct CloudRunWorkloadTests {
             vpc: vpc,
             context: context
         ).link(bucket)
-        _ = GCP.SchedulerJob(
+        let schedule = GCP.SchedulerJob(
             "processor-nightly",
             schedule: "0 2 * * *",
             target: .cloudRunJob(job, serviceAccount: schedulerIdentity),
@@ -56,12 +56,13 @@ struct CloudRunWorkloadTests {
         )
         let token = try #require(target["oauthToken"] as? [String: Any])
         #expect(token["serviceAccountEmail"] as? String == "${testing-job-scheduler-service-account.email}")
-        #expect(context.store.resources.contains { $0.type == "gcp:cloudrunv2:JobIamMember" })
+        let grant = try resource(type: "gcp:cloudrunv2:JobIamMember", in: context)
+        #expect(schedule.job.dependsOn?.contains { $0.resource.chosenName == grant.chosenName } == true)
         #expect(context.store.resources.contains { $0.type == "gcp:storage:BucketIAMMember" })
         #expect(job.environment.values.keys.contains("BUCKET_RESULTS_NAME"))
     }
 
-    @Test("Cloud Run worker pools support automatic scaling and linked resources")
+    @Test("Cloud Run worker pools support scaling to zero and linked resources")
     func workerPool() throws {
         let context = makeContext()
         let identity = GCP.ServiceAccount("worker-identity", context: context)
@@ -70,19 +71,30 @@ struct CloudRunWorkloadTests {
             "consumer",
             image: "us-docker.pkg.dev/example/consumer:latest",
             serviceAccount: identity,
-            scaling: .automatic(minimumInstances: 1, maximumInstances: 10),
+            scaling: .manual(instanceCount: 0),
             environment: ["subscription": "jobs"],
             context: context
         ).link(bucket)
 
         let properties = try properties(type: "gcp:cloudrunv2:WorkerPool", in: context)
         let scaling = try #require(properties["scaling"] as? [String: Any])
-        #expect(scaling["scalingMode"] as? String == "AUTOMATIC")
-        #expect(scaling["minInstanceCount"] as? Int == 1)
-        #expect(scaling["maxInstanceCount"] as? Int == 10)
+        #expect(scaling["scalingMode"] as? String == "MANUAL")
+        #expect(scaling["manualInstanceCount"] as? Int == 0)
+        #expect(scaling["minInstanceCount"] == nil)
+        #expect(scaling["maxInstanceCount"] == nil)
         let template = try #require(properties["template"] as? [String: Any])
         #expect(template["serviceAccount"] as? String == "${testing-worker-identity-service-account.email}")
         #expect(worker.environment.values.keys.contains("BUCKET_WORK_ITEMS_NAME"))
+    }
+
+    @Test("Jobs and worker pools require 512 MiB for always-allocated CPU")
+    func alwaysAllocatedMemory() async {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunJob("job", image: "test", memory: "256Mi", context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunWorkerPool("worker", image: "test", memory: "256Mi", context: makeContext())
+        }
     }
 
     @Test("Cloud Run jobs reject duplicate normalized secret names")

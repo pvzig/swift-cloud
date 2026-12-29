@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import CloudCore
@@ -144,6 +145,93 @@ struct CloudRunServiceTests {
         }
     }
 
+    @Test("Cloud Run validates container names, dependencies, probes, and startup cycles")
+    func startupOrder() async {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService.Sidecar("invalid_name", image: "test")
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService.Sidecar(String(repeating: "a", count: 64), image: "test")
+        }
+        _ = GCP.CloudRunService.Sidecar(String(repeating: "a", count: 63), image: "test")
+        _ = GCP.CloudRunService.Sidecar("2.otel-collector", image: "test")
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService(
+                "backend", image: "test", applicationDependencies: ["missing"], context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService(
+                "backend", image: "test", sidecars: [.init("app", image: "test")], context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService(
+                "backend", image: "test", applicationDependencies: ["proxy"],
+                sidecars: [.init("proxy", image: "test")], context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService(
+                "backend", image: "test", applicationDependencies: ["proxy"],
+                sidecars: [.init("proxy", image: "test", dependencies: ["app"], startupProbe: .tcp(port: 9090))],
+                context: makeContext())
+        }
+        _ = GCP.CloudRunService(
+            "backend", image: "test", applicationDependencies: ["proxy"],
+            sidecars: [
+                .init("logger", image: "test", dependencies: ["app"]),
+                .init("proxy", image: "test", startupProbe: .tcp(port: 9090)),
+            ], context: makeContext())
+    }
+
+    @Test("Cloud Run limits the sum of the app and sidecar CPU allocations to eight")
+    func totalCPULimit() async {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService(
+                "backend", image: "test", cpu: 8, memory: "4Gi",
+                sidecars: [.init("helper", image: "test")], context: makeContext())
+        }
+        _ = GCP.CloudRunService(
+            "backend", image: "test", cpu: 6, memory: "4Gi",
+            sidecars: [.init("helper", image: "test", cpu: 2)], context: makeContext())
+    }
+
+    @Test("Cloud Run checks per-container memory limits and total memory for instance billing")
+    func memoryLimits() async {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService("backend", image: "test", memory: "4097Mi", context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService(
+                "backend", image: "test", memory: "256Mi", cpuAllocation: .always, context: makeContext())
+        }
+        _ = GCP.CloudRunService(
+            "backend", image: "test", memory: "256Mi", cpuAllocation: .always,
+            sidecars: [.init("helper", image: "test", memory: "256Mi")], context: makeContext())
+        _ = GCP.CloudRunService("backend", image: "test", memory: "128Mi", context: makeContext())
+        _ = GCP.CloudRunService("backend", image: "test", cpu: 8, memory: "32Gi", context: makeContext())
+    }
+
+    @Test("Cloud Run rejects normalized reserved variable names for literals, secrets, and later edits")
+    func reservedVariables() async throws {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService("backend", image: "test", environment: ["port": "8080"], context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.CloudRunService.Sidecar(
+                "helper", image: "test", secretEnvironment: [.init("k-service", secret: "key")])
+        }
+        let service = GCP.CloudRunService(
+            "backend", image: "test", sidecars: [.init("helper", image: "test", environment: ["port": "9091"])],
+            context: makeContext())
+        let template = try #require(try properties(of: service.service)["template"] as? [String: Any])
+        let containers = try #require(template["containers"] as? [[String: Any]])
+        #expect(containers[1]["envs"] as? [[String: String]] == [["name": "PORT", "value": "9091"]])
+
+        service.environment["cloud-run-task-count"] = "2"
+        #expect(throws: EncodingError.self) {
+            try properties(of: service.service)
+        }
+    }
+
     @Test("Container image uses Artifact Registry and an immutable output reference")
     func containerImage() throws {
         let context = makeContext()
@@ -213,5 +301,22 @@ struct CloudRunServiceTests {
 
         #expect(image.dockerfile.contains("CMD [\"serve\", \"--config\", \"production.json\"]"))
         #expect(image.dockerfile.contains("--hostname") == false)
+    }
+
+    @Test("Container arguments survive Docker's JSON exec form")
+    func quotedContainerArguments() throws {
+        let context = makeContext()
+        let arguments = ["", "two words", "a\"b", "c\\d", "line\nbreak", "$HOME", "🦉"]
+        let image = GCP.ContainerImage(
+            "backend",
+            targetName: "ExampleService",
+            repository: GCP.ArtifactRegistry("containers", context: context),
+            arguments: arguments,
+            context: context
+        )
+        let command = try #require(image.dockerfile.split(separator: "\n").last)
+        #expect(command.hasPrefix("CMD "))
+        let decoded = try JSONDecoder().decode([String].self, from: Data(command.dropFirst(4).utf8))
+        #expect(decoded == arguments)
     }
 }

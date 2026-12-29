@@ -567,16 +567,25 @@ struct Infrastructure: GCPProject {
 }
 ```
 
-Declare the APIs required by your components and use them as dependencies so
-activation completes before Pulumi creates the infrastructure:
+Declare the APIs required by your components and make the resources depend on
+activation. The example below uses IAM to create a service account and the
+Resource Manager API for project IAM grants.
 
 ```swift
 let apis: [any ResourceProvider] = [
+    GCP.ProjectService(.iam),
+    GCP.ProjectService(.cloudResourceManager),
     GCP.ProjectService(.artifactRegistry),
     GCP.ProjectService(.cloudRun),
 ]
 let options = Resource.Options.dependsOn(apis)
 ```
+
+Google can take a few minutes to propagate API activation and IAM grants in a
+new project. If the first deployment reports `SERVICE_DISABLED` for an API
+that now appears in `gcloud services list --enabled --project PROJECT_ID`,
+wait for propagation and deploy the same stage again. Swift Cloud saves partial
+updates. Removing a stage leaves project-wide APIs enabled.
 
 #### Cloud Run Service
 
@@ -597,12 +606,15 @@ let service = GCP.CloudRunService(
     "backend",
     image: image.reference,
     serviceAccount: runtimeIdentity,
-    protocol: .http2,
-    scaling: .init(minimumInstances: 1, maximumInstances: 10),
-    publicAccess: true,
+    scaling: .init(maximumInstances: 10),
     options: options
 )
 ```
+
+Services require authentication by default. Grant a caller access with
+`service.allowInvocation(from: caller)`. Set `publicAccess: true` only for
+public endpoints. The default protocol is HTTP/1. Use `protocol: .http2`
+when your application accepts cleartext HTTP/2 (h2c).
 
 `ContainerImage` writes its Dockerfile with a Dockerfile-specific ignore file
 that sends only the built binary, its resource bundles, and the `Content`,
@@ -613,14 +625,20 @@ once. By default the binary is compiled in a `swift` Ubuntu container, which
 runs under emulation on Apple silicon; pass `build: .staticLinuxSDK` to
 cross-compile natively with the static Linux Swift SDK instead.
 
-A workload given a `vpc` runs in the VPC's region, because Direct VPC egress
-only attaches to a subnet in the workload's own region. Memory accepts any
-quantity Cloud Run accepts, such as `512Mi`, `1Gi`, `0.5Gi`, or `1G`.
-Environment keys that normalize to the same variable name, such as `api-key`
-and `API_KEY`, are rejected. Text in `command`, `arguments`, and environment
-values reaches the container verbatim, so shell syntax such as `${HOME}` is not
-treated as a Pulumi reference, while interpolated outputs such as
-`"gs://\(bucket.name)"` still resolve.
+A workload given a `vpc` runs in the VPC's region. Memory quantities can use
+binary or decimal units such as `512Mi`, `1Gi`, `0.5Gi`, or `1G`. Services with
+always-allocated CPU, jobs, and worker pools require at least 512 MiB in total.
+The application and its sidecars share a limit of 8 vCPUs per instance.
+Give a sidecar a startup probe if another container depends on it. The ingress
+container is named `app` and gets its probe from Cloud Run.
+
+Cloud Run sets `PORT` on the ingress container. Only sidecars can set their own
+`PORT`. Swift Cloud checks reserved names after normalization and rejects
+duplicate literal keys such as `api-key` and `API_KEY`. A secret takes precedence
+over a literal with the same normalized name. Text such as `${HOME}` is escaped
+for Pulumi, while interpolated outputs such as `"gs://\(bucket.name)"` still
+resolve. Avoid empty strings in image arguments. Cloud Run can drop them even
+when the Docker image contains them.
 
 #### Cloud Run Job
 
@@ -649,9 +667,15 @@ let worker = GCP.CloudRunWorkerPool(
     "events-worker",
     image: image.reference,
     serviceAccount: runtimeIdentity,
-    scaling: .automatic(maximumInstances: 10)
+    scaling: .manual(instanceCount: 1)
 ).link(subscription)
 ```
+
+Use `.manual(instanceCount: 0)` to stop workers without removing the pool.
+The pinned Pulumi GCP provider sends a manual instance count even for
+[automatic scaling](https://docs.cloud.google.com/run/docs/configuring/workerpools/cpu-autoscaling).
+Cloud Run rejects that combination. Changing the pool to automatic scaling
+outside Pulumi can also cause later updates to fail after a refresh.
 
 #### API Gateway
 
@@ -659,6 +683,12 @@ This component creates a managed Google Cloud API Gateway from an OpenAPI or
 gRPC document and authorizes it to invoke its Cloud Run backends. The provider
 generates a unique config ID for each immutable revision, including when an
 interpolated backend URL or service-account email changes.
+
+After a rollout, check a route through the gateway before sending traffic.
+An updated configuration can appear active before the gateway consistently
+sends the backend identity token. If a request returns 403, check the Cloud Run
+request log, the configured service account, its invoker grant and the audience.
+Keep the backend private while diagnosing authentication.
 
 API Gateway calls backends through their public `run.app` URL, so backends must
 use the default `.all` ingress; the component rejects internal-only backends.
@@ -677,10 +707,16 @@ let gateway = GCP.APIGateway(
 
 #### Bucket
 
-This component creates a Cloud Storage bucket with optional object versioning
-and public read access. Outside production stages, `forceDestroy` defaults to
-`true` so removing a stage also deletes its objects, matching AWS buckets;
-production buckets must be emptied first unless you pass `forceDestroy: true`.
+Buckets are private by default. Outside production, `forceDestroy` defaults to
+`true` so removing a stage also deletes its objects. Empty production buckets
+before removal unless you pass `forceDestroy: true`.
+
+[Cloud Storage soft delete](https://docs.cloud.google.com/storage/docs/soft-delete)
+controls recovery after deletion, independently of `forceDestroy` and object
+versioning. Omit `softDeleteRetention` to keep Google's default. Set a duration
+of 7 to 90 days in whole seconds to choose a recovery window. For disposable
+data, `softDeleteRetention: .zero` disables recovery of new deletions.
+Changing the policy leaves previously retained objects on their original schedule.
 
 ```swift
 let bucket = GCP.Bucket(
@@ -734,6 +770,14 @@ This component creates an HTTP task queue with dispatch limits, retry policy,
 OIDC authentication, and queue-scoped enqueuer access. Applications create the
 individual tasks and their request payloads through the Cloud Tasks API.
 
+For authenticated queues, `link` and `allowEnqueuing` also grant the producer
+`roles/iam.serviceAccountUser` on the dispatcher. [Cloud Tasks checks
+`iam.serviceAccounts.actAs`](https://docs.cloud.google.com/tasks/docs/reference/rest/v2/OidcToken)
+even when the queue supplies the token. Use a dedicated dispatcher in the
+queue's project with only the permissions needed to invoke its destination.
+Review existing dispatchers before upgrading because this grant allows a
+producer to attach the dispatcher to other resources it can create.
+
 Cloud Tasks reserves a deleted queue's name for several days, so the queue name
 ends with a random suffix that changes when the stack recreates the queue. Use
 the `QUEUE_<NAME>_NAME` or `QUEUE_<NAME>_ID` link variables rather than a
@@ -750,6 +794,15 @@ let queue = GCP.TaskQueue(
     target: .cloudRun(service, serviceAccount: dispatcherIdentity)
 ).allowEnqueuing(from: producerIdentity)
 ```
+
+`.cloudRun` overrides every task's scheme, host, and port with the selected
+service's HTTPS origin. The request path and query come from the task.
+This also affects pending tasks when upgrading an existing queue. Follow
+[Google's queue routing instructions](https://docs.cloud.google.com/tasks/docs/configuring-queues)
+to pause delivery, deploy the change, allow it to propagate, and resume delivery.
+Keep `state: .paused` in the deployment until you're ready to resume.
+Use `.oidc` only when trusted producers should choose the destination for a
+request carrying the queue's identity token.
 
 #### Cloud Scheduler
 
@@ -775,7 +828,7 @@ let schedule = GCP.SchedulerJob(
 This component routes Google Cloud events to Cloud Run or Workflows and grants
 the trigger identity permission to invoke its destination. For Cloud Storage
 events it also allows the project's Cloud Storage service agent to publish to
-Pub/Sub.
+Pub/Sub. Pub/Sub `messagePublished` triggers use Eventarc's default JSON format.
 
 Criteria are matched against the event, so they need physical names. Use
 `.bucket(bucket)` or pass an output such as `bucket.name` rather than the name
@@ -807,6 +860,20 @@ end with a random suffix that changes when the instance is recreated. Use the
 left in the database when a link is removed, because PostgreSQL cannot drop a
 role that owns objects.
 
+Set `sslMode: .encryptedOnly` to require encrypted connections on the primary
+and any replicas. Omitting the option preserves Cloud SQL's default.
+
+`link` and `allowConnections` use [IAM Conditions](https://docs.cloud.google.com/sql/docs/postgres/iam-conditions)
+to grant connector access only to the selected instance and its read
+replicas. When IAM authentication is enabled, the same restriction applies
+to login access. Configure database, schema and table permissions separately.
+For a service account named `worker@my-project.iam.gserviceaccount.com`, the
+login name is `worker@my-project.iam` on PostgreSQL and `worker` on MySQL.
+
+When upgrading, explicitly link each database the workload uses. Earlier
+versions granted the connector roles across the project. A separate,
+unconditional project role still authorizes access beyond these links.
+
 ```swift
 let vpc = GCP.VPC("network")
 
@@ -816,6 +883,7 @@ let database = GCP.SQLDatabase(
     databaseName: "app",
     availability: .regional,
     vpc: vpc,
+    sslMode: .encryptedOnly,
     readReplicaCount: 1
 )
 
@@ -875,14 +943,21 @@ service.link(database)
 
 #### Cache
 
-This component creates a Memorystore for Redis instance on a VPC.
+This component creates a Memorystore for Redis instance on a VPC. Enable TLS
+when creating a cache to use a `rediss://` URL and the port assigned by Google.
+The linked `CACHE_<NAME>_SERVER_CA_CERTS` value is a JSON array. Add each
+record's PEM `cert` to your client's trust store and verify the server.
+[Refresh the certificates during rotation](https://docs.cloud.google.com/memorystore/docs/redis/manage-in-transit-encryption).
+TLS authenticates the server. Restrict network access to trusted workloads.
+Existing caches default to plaintext and changing TLS mode replaces the instance.
 
 ```swift
 let cache = GCP.Cache(
     "session-cache",
     vpc: vpc,
     tier: .highAvailability,
-    memorySizeGB: 2
+    memorySizeGB: 2,
+    tlsEnabled: true
 )
 
 service.link(cache)
@@ -910,10 +985,11 @@ let service = GCP.CloudRunService(
 #### VPC
 
 This component creates a custom-mode VPC, a regional subnet, and private
-service access for resources such as Cloud SQL and Memorystore. Google keeps a
-deleted Cloud SQL instance attached to the private services connection for
-several days, so the connection is abandoned rather than deleted when a stage
-is removed; deleting the network removes its peering.
+service access for resources such as Cloud SQL and Memorystore. Size the two
+address ranges independently. For [Cloud Run Direct VPC egress](https://docs.cloud.google.com/run/docs/configuring/vpc-direct-vpc),
+use a subnet of `/26` or larger and allow room for overlapping revisions.
+Google recommends a separate `/16` for [private services access](https://docs.cloud.google.com/vpc/docs/configure-private-services-access).
+Cloud SQL can require a free `/24` for each region or database type.
 
 ```swift
 let vpc = GCP.VPC(
@@ -922,6 +998,17 @@ let vpc = GCP.VPC(
     privateServicePrefixLength: 16
 )
 ```
+
+When removing a stage, Swift Cloud lets deletion of the network remove the
+private services peering. Google can keep a deleted Cloud SQL instance attached
+to that peering for several days.
+
+If `remove` reports that a `serverless-ipv4-cloudrun-*` address is using the
+subnet, confirm that the Cloud Run workloads are gone. Cloud Run can take
+[one to two hours to release its addresses](https://docs.cloud.google.com/run/docs/configuring/vpc-direct-vpc#delete-subnet).
+Leave the service agent permissions and the Swift Cloud home intact. Once
+the reservation clears, rerun `swift run Infra remove --stage STAGE` to resume
+from the saved checkpoint. Running `deploy` would recreate deleted resources.
 
 #### Firewall Rule
 
@@ -1022,7 +1109,7 @@ categories, but it does not pretend that unlike services have identical APIs.
 
 | AWS surface | GCP surface | Coverage |
 | --- | --- | --- |
-| Web server, cluster, auto scaling | Cloud Run service and worker pool | Supported |
+| Web server, cluster, auto scaling | Cloud Run service and worker pool | Services support autoscaling. Worker pools use manual scaling. |
 | Lambda and cron | Cloud Run job and Cloud Scheduler | Container workloads supported; no native Swift Cloud Functions runtime |
 | API Gateway routes | API Gateway OpenAPI or gRPC document | Supported with GCP-native configuration |
 | SQS queue | Cloud Tasks queue | Supported for HTTP task dispatch; applications create individual tasks |
@@ -1117,6 +1204,7 @@ Here is a list of all the linked resources:
 | GCP Memorystore     | `CACHE_<NAME>_HOSTNAME`      |
 | GCP Memorystore     | `CACHE_<NAME>_PORT`          |
 | GCP Memorystore     | `CACHE_<NAME>_URL`           |
+| GCP Memorystore with TLS | `CACHE_<NAME>_SERVER_CA_CERTS` |
 
 ### Optional GCP runtime clients
 

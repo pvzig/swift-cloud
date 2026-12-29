@@ -4,6 +4,10 @@ extension GCP {
     public struct Cache: GCPComponent {
         public let cache: Resource
 
+        /// JSON array of Memorystore CA records when TLS is enabled. Trust
+        /// every record's PEM-encoded `cert` during certificate rotation.
+        public let serverCACertificatesJSON: Output<String>?
+
         public var name: Output<String> {
             cache.name
         }
@@ -17,7 +21,8 @@ extension GCP {
         }
 
         public var url: Output<String> {
-            "redis://\(hostname):\(port)"
+            let scheme = serverCACertificatesJSON == nil ? "redis" : "rediss"
+            return "\(scheme)://\(hostname):\(port)"
         }
 
         public init(
@@ -27,6 +32,7 @@ extension GCP {
             tier: Tier = .basic,
             memorySizeGB: Int = 1,
             redisVersion: String = "REDIS_7_2",
+            tlsEnabled: Bool = false,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
@@ -46,12 +52,22 @@ extension GCP {
                     "connectMode": "PRIVATE_SERVICE_ACCESS",
                     "reservedIpRange": vpc.privateAddress.name,
                     "authEnabled": false,
-                    "transitEncryptionMode": "DISABLED",
+                    "transitEncryptionMode": tlsEnabled ? "SERVER_AUTHENTICATION" : "DISABLED",
                 ],
                 options: options,
                 context: context,
                 dependsOn: [vpc.privateServiceConnection]
             )
+            // The list can contain multiple active CAs. Keep it intact instead
+            // of pinning a single certificate or hard-coding the TLS port.
+            serverCACertificatesJSON =
+                tlsEnabled
+                ? Variable<String>(
+                    name: "\(name)-redis-server-ca-certs",
+                    definition: ["fn::toJSON": cache.output.keyPath("serverCaCerts")],
+                    context: context
+                ).output
+                : nil
         }
     }
 }
@@ -65,15 +81,13 @@ extension GCP.Cache {
 
 extension GCP.Cache: GCPLinkable {
     public var properties: LinkProperties? {
-        .init(
-            type: "cache",
-            name: cache.chosenName,
-            properties: [
-                "hostname": hostname,
-                "port": port,
-                "url": url,
-            ]
-        )
+        var properties: [String: any Input<String>] = [
+            "hostname": hostname,
+            "port": port,
+            "url": url,
+        ]
+        properties["server_ca_certs"] = serverCACertificatesJSON
+        return .init(type: "cache", name: cache.chosenName, properties: properties)
     }
 
     public func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider] {

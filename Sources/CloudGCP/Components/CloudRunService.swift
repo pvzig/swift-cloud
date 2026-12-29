@@ -58,7 +58,9 @@ extension GCP {
         ) {
             precondition((1...65_535).contains(port), "port must be a valid TCP port")
             precondition((1...1_000).contains(requestConcurrency), "requestConcurrency must be between 1 and 1000")
-            Self.validateResourceLimits(cpu: cpu, memory: memory)
+            Self.validateStartupOrder(applicationDependencies, sidecars: sidecars)
+            Self.validateResourceLimits(
+                cpu: cpu, memory: memory, alwaysAllocated: cpuAllocation == .always, sidecars: sidecars)
             precondition(
                 (.seconds(1)...Duration.seconds(3_600)).contains(timeout),
                 "timeout must be between 1 and 3600 seconds"
@@ -132,13 +134,46 @@ extension GCP {
             )
 
             if publicAccess {
-                _ = allowInvocation(member: "allUsers", bindingName: "public")
+                makePublic()
             }
         }
     }
 }
 
 extension GCP.CloudRunService {
+    private static func validateStartupOrder(_ applicationDependencies: [String], sidecars: [Sidecar]) {
+        precondition(sidecars.count < 10, "Cloud Run allows up to 10 containers, including the application")
+        guard !sidecars.isEmpty || !applicationDependencies.isEmpty else { return }
+
+        // Cloud Run provides the ingress container's startup probe. Only
+        // sidecars that other containers depend on need an explicit probe.
+        var dependencies = ["app": applicationDependencies]
+        var probed: Set<String> = ["app"]
+        for sidecar in sidecars {
+            precondition(dependencies[sidecar.name] == nil, "Duplicate Cloud Run container name: \(sidecar.name)")
+            dependencies[sidecar.name] = sidecar.dependencies
+            if sidecar.startupProbe != nil {
+                probed.insert(sidecar.name)
+            }
+        }
+        for name in dependencies.values.joined() {
+            precondition(dependencies[name] != nil, "Unknown Cloud Run container dependency: \(name)")
+            precondition(probed.contains(name), "Cloud Run dependency \(name) requires a startup probe")
+        }
+
+        // At most ten containers. Repeatedly remove containers whose
+        // dependencies have all started, leaving only cycles and their dependents.
+        while !dependencies.isEmpty {
+            let ready = dependencies.filter { _, prerequisites in
+                prerequisites.allSatisfy { dependencies[$0] == nil }
+            }
+            precondition(!ready.isEmpty, "Cloud Run container dependencies contain a cycle")
+            for name in ready.keys {
+                dependencies.removeValue(forKey: name)
+            }
+        }
+    }
+
     public enum ContainerProtocol: String, Sendable {
         case http1
         case http2 = "h2c"
@@ -318,8 +353,13 @@ extension GCP.CloudRunService {
             startupProbe: Probe? = nil,
             livenessProbe: Probe? = nil
         ) {
+            // An empty name lets Cloud Run assign one.
+            precondition(
+                name.isEmpty || name.wholeMatch(of: /[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?/) != nil,
+                "Sidecar names must be at most 63 lowercase letters, digits, dots or hyphens, starting and ending with a letter or digit"
+            )
             GCP.CloudRunService.validateResourceLimits(cpu: cpu, memory: memory)
-            GCP.CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
+            GCP.CloudRunService.validateEnvironment(environment, secrets: secretEnvironment, sidecar: true)
 
             self.name = name
             self.image = image
@@ -365,23 +405,35 @@ extension GCP.CloudRunService {
 extension GCP.CloudRunService {
     @discardableResult
     public func allowInvocation(from serviceAccount: GCP.ServiceAccount) -> Self {
-        allowInvocation(
+        _ = invocationGrant(to: serviceAccount)
+        return self
+    }
+
+    /// Delivery resources wait for the binding before they can send traffic.
+    func invocationGrant(to serviceAccount: GCP.ServiceAccount) -> Resource {
+        invocationGrant(
             member: serviceAccount.member,
             bindingName: serviceAccount.resource.chosenName
         )
     }
 
-    @discardableResult
-    public func makePublic() -> Self {
-        allowInvocation(member: "allUsers", bindingName: "public")
+    /// Keep a caller-supplied path separate from the authority of the service URL.
+    func requestPath(_ path: String) -> String {
+        let separator = path.isEmpty || path.hasPrefix("/") ? "" : "/"
+        return GCP.literal(separator + path, context: service.context)
     }
 
     @discardableResult
-    private func allowInvocation(
+    public func makePublic() -> Self {
+        _ = invocationGrant(member: "allUsers", bindingName: "public")
+        return self
+    }
+
+    private func invocationGrant(
         member: any Input<String>,
         bindingName: String
-    ) -> Self {
-        _ = GCP.sharedResource(
+    ) -> Resource {
+        GCP.sharedResource(
             name: "\(service.chosenName)-invoker-\(bindingName)",
             type: "gcp:cloudrunv2:ServiceIamMember",
             properties: [
@@ -394,7 +446,6 @@ extension GCP.CloudRunService {
             options: GCP.derivedOptions(service.options),
             context: service.context
         )
-        return self
     }
 }
 
@@ -523,13 +574,29 @@ extension GCP.CloudRunService {
         return AnyEncodable(literalEnvironment + secrets.map(\.properties))
     }
 
-    /// Rejects environment keys that normalize to the same variable name, which
-    /// would otherwise leave the winner up to dictionary ordering.
+    /// Only a non-ingress sidecar can set its own PORT.
+    static func isValidEnvironmentName(_ name: String, sidecar: Bool = false) -> Bool {
+        switch name {
+        case "", "K_SERVICE", "K_REVISION", "K_CONFIGURATION", "CLOUD_RUN_JOB", "CLOUD_RUN_EXECUTION",
+            "CLOUD_RUN_TASK_INDEX", "CLOUD_RUN_TASK_ATTEMPT", "CLOUD_RUN_TASK_COUNT":
+            false
+        case "PORT":
+            sidecar
+        default:
+            true
+        }
+    }
+
     static func validateEnvironment(
         _ environment: [String: any Input<String>],
-        secrets: [SecretEnvironmentVariable]
+        secrets: [SecretEnvironmentVariable],
+        sidecar: Bool = false
     ) {
         let secretNames = secrets.map { Environment.key(from: $0.name) }
+        for name in secretNames {
+            precondition(
+                isValidEnvironmentName(name, sidecar: sidecar), "Invalid or reserved Cloud Run variable: \(name)")
+        }
         precondition(
             Set(secretNames).count == secretNames.count,
             "secretEnvironment names must be unique after normalization"
@@ -537,6 +604,8 @@ extension GCP.CloudRunService {
         var keysByName: [String: String] = [:]
         for key in environment.keys.sorted() {
             let name = Environment.key(from: key)
+            precondition(
+                isValidEnvironmentName(name, sidecar: sidecar), "Invalid or reserved Cloud Run variable: \(name)")
             if let existing = keysByName[name] {
                 preconditionFailure(
                     "environment keys \"\(existing)\" and \"\(key)\" both become \(name)"
@@ -546,8 +615,14 @@ extension GCP.CloudRunService {
         }
     }
 
-    static func validateResourceLimits(cpu: Int, memory: String) {
+    static func validateResourceLimits(
+        cpu: Int, memory: String, alwaysAllocated: Bool = false, sidecars: [Sidecar] = []
+    ) {
         precondition([1, 2, 4, 6, 8].contains(cpu), "cpu must be one of 1, 2, 4, 6, or 8")
+        precondition(
+            sidecars.reduce(cpu) { $0 + $1.cpu } <= 8,
+            "Cloud Run allows at most 8 CPUs across the application and all sidecars"
+        )
         let minimumMemoryMiB: Double =
             switch cpu {
             case 1, 2: 128
@@ -564,6 +639,13 @@ extension GCP.CloudRunService {
             memoryMiB >= minimumMemoryMiB,
             "\(cpu) Cloud Run CPUs require at least \(Int(minimumMemoryMiB))Mi of memory"
         )
+        precondition(memoryMiB <= Double(cpu * 4_096), "\(cpu) Cloud Run CPUs support at most \(cpu * 4)Gi of memory")
+        if alwaysAllocated {
+            // The 512 MiB floor applies to the entire instance. Each sidecar
+            // has already validated its own per-container CPU and memory limits.
+            let total = sidecars.reduce(memoryMiB) { $0 + (Self.memoryMiB($1.memory) ?? 0) }
+            precondition(total >= 512, "Always-allocated Cloud Run CPU requires at least 512Mi of total memory")
+        }
     }
 
     /// Parses a Kubernetes-style quantity, which Cloud Run accepts with binary
@@ -600,8 +682,17 @@ struct CloudRunEnvironment: Encodable, Sendable {
     let context: Context
 
     func encode(to encoder: Encoder) throws {
+        // A caller can also add entries through the mutable environment after init.
+        let values = environment.values
+        if let name = values.keys.first(where: { !GCP.CloudRunService.isValidEnvironmentName($0) }) {
+            throw EncodingError.invalidValue(
+                name,
+                .init(
+                    codingPath: encoder.codingPath, debugDescription: "Invalid or reserved Cloud Run variable: \(name)")
+            )
+        }
         try GCP.CloudRunService.environmentProperties(
-            environment.values,
+            values,
             secrets: secrets,
             context: context
         ).encode(to: encoder)

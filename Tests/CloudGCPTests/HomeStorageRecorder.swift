@@ -11,6 +11,7 @@ final class HomeStorageRecorder: StorageProtocol, StorageControlProtocol, Sendab
         var objects: [String: Data] = [:]
         var lists: [ListBucketsRequest] = []
         var creates: [CreateBucketRequest] = []
+        var metadataRequests: [GetObjectRequest] = []
         var writes: [(bucket: String, object: String, data: Data, options: WriteObjectOptions)] = []
         var reads: [HomeReadHandle] = []
     }
@@ -21,6 +22,7 @@ final class HomeStorageRecorder: StorageProtocol, StorageControlProtocol, Sendab
     private let createError: (any Error)?
     private let writeError: (any Error)?
     private let metadataError: (any Error)?
+    private let confirmationError: (any Error)?
     private let bodyError: (any Error)?
     private let racingObject: Data?
     private let paginate: Bool
@@ -34,6 +36,7 @@ final class HomeStorageRecorder: StorageProtocol, StorageControlProtocol, Sendab
         createError: (any Error)? = nil,
         writeError: (any Error)? = nil,
         metadataError: (any Error)? = nil,
+        confirmationError: (any Error)? = nil,
         bodyError: (any Error)? = nil,
         racingObject: Data? = nil,
         paginate: Bool = false,
@@ -45,6 +48,7 @@ final class HomeStorageRecorder: StorageProtocol, StorageControlProtocol, Sendab
         self.createError = createError
         self.writeError = writeError
         self.metadataError = metadataError
+        self.confirmationError = confirmationError
         self.bodyError = bodyError
         self.racingObject = racingObject
         self.paginate = paginate
@@ -53,6 +57,7 @@ final class HomeStorageRecorder: StorageProtocol, StorageControlProtocol, Sendab
 
     var lists: [ListBucketsRequest] { state.withLock { $0.lists } }
     var creates: [CreateBucketRequest] { state.withLock { $0.creates } }
+    var metadataRequests: [GetObjectRequest] { state.withLock { $0.metadataRequests } }
     var writes: [(bucket: String, object: String, data: Data, options: WriteObjectOptions)] {
         state.withLock { $0.writes }
     }
@@ -86,6 +91,12 @@ final class HomeStorageRecorder: StorageProtocol, StorageControlProtocol, Sendab
             if createConflict { throw RequestError.service(.init(code: .alreadyExists, message: "Concurrent winner")) }
             return request.bucket ?? .init()
         }
+    }
+
+    func getObject(request: GetObjectRequest, options: RequestOptions) async throws -> GoogleCloudStorage.Object {
+        state.withLock { $0.metadataRequests.append(request) }
+        if let confirmationError { throw confirmationError }
+        return .init().with { $0.name = request.object }
     }
 
     func writeObject(

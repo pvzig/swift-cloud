@@ -86,8 +86,15 @@ equivalent.
 - Google Cloud names must match `[a-z]([-a-z0-9]*[a-z0-9])?`. Stages default to
   the current git branch, so `Context.gcpStage` prefixes stages that do not
   begin with a letter rather than emitting names Google rejects.
-- Cloud Run owns the `PORT` environment variable and rejects deployments that
-  set it, so the component configures `containerPort` only.
+- Cloud Run owns `PORT` for the ingress container and rejects it on jobs and
+  workers. Sidecars can specify their own `PORT`. Workloads validate reserved
+  names after normalization. Sidecar dependencies must resolve to containers
+  with startup probes and form an acyclic graph.
+- Cloud Run limits CPU to 8 vCPUs across all containers in an instance.
+  It validates memory per container and applies a 512 MiB instance
+  minimum to always-allocated CPU, jobs, and workers. Worker pools support
+  manual scaling, including zero. Automatic worker scaling is deprecated
+  because Pulumi GCP 9.33.0 sends a conflicting manual count.
 - Serverless network endpoint groups must be co-located with their Cloud Run
   service, so the edge components read the service's own location instead of
   assuming the project default region.
@@ -147,7 +154,11 @@ equivalent.
   create the Pub/Sub service-agent publisher and subscriber grants required for
   forwarding to work.
 - Eventarc custom transport topics are accepted only for Pub/Sub
-  `messagePublished` triggers, matching the Google API contract.
+  `messagePublished` triggers. These triggers use the default JSON format
+  because Eventarc rejects an explicit content type, even `application/json`.
+- Scheduler, Eventarc, Cloud Tasks and API Gateway wait for the corresponding
+  destination IAM grants. Project-wide API activation and IAM changes can
+  still take time to propagate after the operation succeeds.
 - Cloud CDN policies include an explicit signed-URL cache age so the Pulumi
   provider accepts the policy block.
 - Artifact Registry authentication uses Docker's configured credential store.
@@ -157,9 +168,10 @@ equivalent.
   configuration rather than copying the AWS route-builder API.
 - API Gateway text documents use Pulumi's `fn::toBase64` intrinsic so Output
   interpolation resolves before encoding.
-- Cloud Tasks is an HTTP task queue, not a subscription abstraction. The
-  component owns queue policy and target authentication; applications still
-  create each task and its request payload through the Cloud Tasks API.
+- Cloud Tasks owns queue policy and target authentication. Applications
+  create each task and payload. Cloud Run targets override the scheme, host,
+  and port while retaining the path and query. Authenticated queues grant
+  producers enqueue access on the queue and actAs on the dispatcher account.
 - Firestore and Spanner cover the document and globally distributed relational
   data categories, but intentionally expose their native schemas rather than
   imitating DynamoDB or DSQL types.
@@ -170,16 +182,26 @@ equivalent.
   `databaseVersion`. IAM database users are created only when IAM
   authentication is enabled, and provider-generated instance names permit
   replacement after Google's deleted-name retention window.
+- Cloud SQL links condition the connector and, when enabled, IAM login roles
+  on each instance's full resource name in its own project. Primary and
+  replica instances receive separate grants. The database user belongs to
+  the primary. Explicit project-wide grants remain independent.
 - Cloud SQL explicitly defaults to Enterprise edition for the custom default
   tier, including on PostgreSQL 16 and later. Callers can select Enterprise
   Plus with a compatible predefined tier; replicas use the selected edition.
   IAM user creation preserves full service-account emails for MySQL and omits
   `.gserviceaccount.com` only for PostgreSQL.
+- Cloud SQL applies an explicit SSL mode to the primary and replicas when
+  requested. Memorystore TLS is opt-in. TLS links include a `rediss` URL with
+  the assigned port and all server CA records as JSON for certificate rotation.
 - HTTPS load balancers omit `timeoutSec` on serverless NEG backends because
   Google rejects configuring that timeout.
 - VPC-dependent Cloud SQL, replicas, Redis, and Cloud NAT follow their private
   service connection and subnet region. Firewall ingress requires a source and
   emits only the current `logConfig` shape.
+- Cloud Run can retain a Direct VPC egress address after a workload has been
+  deleted. A failed subnet deletion stays in the checkpoint. Running `remove`
+  again after Google releases the address finishes the teardown.
 - Redis and Eventarc omit unsupported provider properties. Storage Eventarc
   triggers grant the Storage service agent Pub/Sub publishing access.
 - The provider does not create secret payload versions or encode
@@ -192,15 +214,21 @@ equivalent.
 - The GCS home uses Google's Storage SDK and ADC through lazily created, shared
   data/control clients. Callers can supply `ClientOptions` or protocol clients.
   Existing bucket names, object paths and JSON payloads remain compatible.
+- Application buckets preserve the service's soft delete default unless the
+  caller explicitly sets a retention duration. Zero disables retention of new
+  deletions. Other durations must be 7 to 90 days in whole seconds.
 - Home reads fail closed: only a provider-confirmed missing item may create a
   new passphrase or start from absent state. GCS bootstrap tolerates a verified
   concurrent bucket-create winner, and authentication, authorization,
-  transport, checksum, decoding, and cancellation failures propagate. Only a
-  typed initial-read NOT_FOUND establishes absence; resumed-body failures never
-  initialize state. Passphrases use generation-match zero and read back a
+  transport, checksum, decoding, and cancellation failures propagate. An
+  unstructured 404 on the initial media request requires a typed NOT_FOUND
+  from the metadata API for the same object. Body failures never initialize
+  state. Passphrases use generation-match zero and read back a
   concurrent winner. Stack snapshot writes retain the existing unconditional
   contract; this transport change does not add distributed locking.
 - Each stage has its own Pulumi project directory and explicit stack selection.
+  Pulumi resources read with `get` can omit their creation and modification
+  timestamps. Stack exports preserve these missing values as nil.
   Commands that consume shared build artifacts serialize within one checkout.
   Cancel addresses the stage in the local backend while a deployment is running.
 - Deploy, refresh and remove publish Pulumi checkpoints, including partial
@@ -266,7 +294,7 @@ clients rather than a generic deployment escape hatch.
 
 | AWS category | GCP implementation | Status |
 | --- | --- | --- |
-| WebServer, Cluster, AutoScaling | CloudRunService, CloudRunWorkerPool | Covered |
+| WebServer, Cluster, AutoScaling | CloudRunService, CloudRunWorkerPool | Service autoscaling and manual worker scaling |
 | Function, Cron | CloudRunJob, SchedulerJob | Container equivalent; native functions are a platform gap |
 | APIGateway | APIGateway | Covered with OpenAPI/gRPC configuration |
 | Queue | TaskQueue | Covered with GCP-native HTTP dispatch semantics |
@@ -296,6 +324,16 @@ and argument parsing before making explicitly requested cloud calls.
 Build deployment binaries with `--build-system native` because the generated
 Dockerfiles consume `.build/<triple>/release`. Finish with `git diff --check`.
 No live cloud operation is required by the local test suite.
+
+To check the real Storage SDK's missing-object behavior, use ADC with access
+to an existing Swift Cloud home and run the following read-only test.
+
+```sh
+SWIFT_CLOUD_GCP_TEST_PROJECT=YOUR_PROJECT_ID swift test --filter liveMissingHomeObject
+```
+
+The test verifies bucket ownership and reads a random absent object. It
+does not bootstrap a bucket or create a passphrase.
 
 ## Status
 

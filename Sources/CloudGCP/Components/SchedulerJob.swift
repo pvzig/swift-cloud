@@ -24,7 +24,6 @@ extension GCP {
             context: Context = .current
         ) {
             var properties = target.properties(attemptDeadline: attemptDeadline, context: context)
-            target.grantInvocation()
             properties["project"] = AnyEncodable(GCP.projectID(options: options, context: context))
             properties["region"] = AnyEncodable(
                 GCP.resolvedRegion(location, options: options, context: context).rawValue)
@@ -38,7 +37,8 @@ extension GCP {
                 type: "gcp:cloudscheduler:Job",
                 properties: AnyEncodable(properties),
                 options: options,
-                context: context
+                context: context,
+                dependsOn: target.invocationGrant.map { [$0] }
             )
         }
     }
@@ -127,7 +127,7 @@ extension GCP.SchedulerJob {
                     authentication: .oauth(serviceAccount, scope: scope))
             case .cloudRun(let service, let path, let method, let serviceAccount, let headers, let body):
                 return http(
-                    uri: "\(service.url)\(path)", method: method, headers: headers, body: body,
+                    uri: "\(service.url)\(service.requestPath(path))", method: method, headers: headers, body: body,
                     authentication: .oidc(serviceAccount, audience: service.url)
                 )
             case .cloudRunJob(let job, let serviceAccount, let body):
@@ -156,15 +156,15 @@ extension GCP.SchedulerJob {
         /// This runs when the job is declared rather than when the target value is
         /// constructed, so building a target that is never scheduled does not leave
         /// an orphan IAM binding in the stack.
-        fileprivate func grantInvocation() {
+        fileprivate var invocationGrant: Resource? {
             switch self {
             case .cloudRun(let service, _, _, let serviceAccount, _, _):
-                service.allowInvocation(from: serviceAccount)
+                service.invocationGrant(to: serviceAccount)
             case .cloudRunJob(let job, let serviceAccount, let body):
                 // Any request body carries execution overrides.
-                job.allowExecution(from: serviceAccount, withOverrides: body != nil)
+                job.executionGrant(to: serviceAccount, withOverrides: body != nil)
             case .http, .oauthHTTP, .pubSub:
-                break
+                nil
             }
         }
     }

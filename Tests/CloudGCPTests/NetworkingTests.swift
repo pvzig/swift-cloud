@@ -16,6 +16,7 @@ struct NetworkingTests {
             engine: .mysql8,
             availability: .regional,
             vpc: vpc,
+            sslMode: .encryptedOnly,
             readReplicaCount: 1,
             options: options,
             context: context
@@ -41,6 +42,7 @@ struct NetworkingTests {
         #expect(settings["availabilityType"] as? String == "REGIONAL")
         let ip = try #require(settings["ipConfiguration"] as? [String: Any])
         #expect(ip["ipv4Enabled"] as? Bool == false)
+        #expect(ip["sslMode"] as? String == "ENCRYPTED_ONLY")
         #expect(ip["privateNetwork"] as? String == "${production-main.id}")
         #expect(database.readReplicas.count == 1)
 
@@ -55,6 +57,7 @@ struct NetworkingTests {
         #expect(replicaFlags.first?["name"] as? String == "cloudsql_iam_authentication")
         let replicaIP = try #require(replicaSettings["ipConfiguration"] as? [String: Any])
         #expect(replicaIP["enablePrivatePathForGoogleCloudServices"] as? Bool == true)
+        #expect(replicaIP["sslMode"] as? String == "ENCRYPTED_ONLY")
 
         let cache = try properties(type: "gcp:redis:Instance", in: context)
         #expect(cache["tier"] as? String == "STANDARD_HA")
@@ -78,6 +81,27 @@ struct NetworkingTests {
                     "${production-main-private-services-connection}"
                 )
             )
+        }
+    }
+
+    @Test("TLS Redis links use the assigned port and preserve all CAs during rotation", arguments: [false, true])
+    func redisTransport(tls: Bool) throws {
+        let context = makeContext()
+        let cache = GCP.Cache(
+            "sessions", vpc: GCP.VPC("vpc", context: context), tlsEnabled: tls, context: context)
+        let instance = try properties(of: cache.cache)
+        #expect(instance["transitEncryptionMode"] as? String == (tls ? "SERVER_AUTHENTICATION" : "DISABLED"))
+        let scheme = tls ? "rediss" : "redis"
+        #expect(cache.url.description == "\(scheme)://${testing-sessions.host}:${testing-sessions.port}")
+        let bindings = try #require(cache.properties?.properties)
+        let variables = try variableDefinitions(in: context)
+        if tls {
+            let ca = try #require(variables["testing-sessions-redis-server-ca-certs"] as? [String: String])
+            #expect(ca["fn::toJSON"] == "${testing-sessions.serverCaCerts}")
+            #expect(bindings["server_ca_certs"]?.description == "${testing-sessions-redis-server-ca-certs}")
+        } else {
+            #expect(variables.isEmpty)
+            #expect(bindings["server_ca_certs"] == nil)
         }
     }
 

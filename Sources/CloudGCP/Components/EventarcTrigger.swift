@@ -24,10 +24,12 @@ extension GCP {
             context: Context = .current
         ) {
             precondition(eventType.isEmpty == false, "eventType must not be empty")
+            let isPubSub = eventType == "google.cloud.pubsub.topic.v1.messagePublished"
             precondition(
-                transportTopic == nil || eventType == "google.cloud.pubsub.topic.v1.messagePublished",
+                transportTopic == nil || isPubSub,
                 "a custom transport topic requires the Pub/Sub messagePublished event type"
             )
+            precondition(!isPubSub || contentType == .json, "Pub/Sub events use JSON delivery")
             let projectID = GCP.projectID(options: options, context: context)
             // Project-level grants live in the trigger's project and go through the
             // shared project-role owner, so triggers that share an identity do not
@@ -39,7 +41,7 @@ extension GCP {
                 options: options,
                 context: context
             )
-            target.grantInvocation(to: serviceAccount, options: options, context: context)
+            let invocation = target.invocationGrant(to: serviceAccount, options: options, context: context)
             if eventType.hasPrefix("google.cloud.storage.") {
                 // Cloud Storage publishes its events to Pub/Sub as its own service
                 // agent, which has no primary ServiceIdentity email.
@@ -63,7 +65,9 @@ extension GCP {
                     "name": tokenize(context.gcpStage, name, maxLength: 63),
                     "location": GCP.resolvedRegion(location, options: options, context: context).rawValue,
                     "serviceAccount": serviceAccount.email,
-                    "eventDataContentType": contentType.rawValue,
+                    // Pub/Sub rejects even an explicit application/json. Let
+                    // Eventarc supply the default for these events.
+                    "eventDataContentType": isPubSub ? nil : contentType.rawValue,
                     "matchingCriterias": matchingCriteria.map(\.properties),
                     "destination": target.properties,
                     "transport": transportTopic.map {
@@ -72,7 +76,7 @@ extension GCP {
                 ],
                 options: options,
                 context: context,
-                dependsOn: [eventReceiverGrant] + [storagePublisherGrant].compactMap { $0 }
+                dependsOn: [eventReceiverGrant, invocation] + [storagePublisherGrant].compactMap { $0 }
             )
         }
     }
@@ -133,7 +137,7 @@ extension GCP.EventarcTrigger {
                     "cloudRunService": [
                         "service": service.name,
                         "region": service.service.output.keyPath("location"),
-                        "path": path,
+                        "path": service.requestPath(path),
                     ]
                 ]
             case .workflow(let workflow):
@@ -141,16 +145,16 @@ extension GCP.EventarcTrigger {
             }
         }
 
-        fileprivate func grantInvocation(
+        fileprivate func invocationGrant(
             to serviceAccount: GCP.ServiceAccount,
             options: Resource.Options?,
             context: Context
-        ) {
+        ) -> Resource {
             switch self {
             case .cloudRun(let service, _):
-                service.allowInvocation(from: serviceAccount)
+                service.invocationGrant(to: serviceAccount)
             case .workflow:
-                _ = GCP.projectRoleGrant(
+                GCP.projectRoleGrant(
                     .workflowsInvoker,
                     member: serviceAccount.member,
                     bindingName: serviceAccount.resource.chosenName,

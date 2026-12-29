@@ -19,6 +19,29 @@ struct GCPHomeTests {
         GCP.Home(projectID: "example-project", location: .usEast1, storageClient: recorder, controlClient: recorder)
     }
 
+    @Test(
+        "The live Storage SDK distinguishes a missing object in an existing home",
+        .enabled(if: ProcessInfo.processInfo.environment["SWIFT_CLOUD_GCP_TEST_PROJECT"] != nil)
+    )
+    func liveMissingHomeObject() async throws {
+        let project = try #require(ProcessInfo.processInfo.environment["SWIFT_CLOUD_GCP_TEST_PROJECT"])
+        let options = ClientOptions().with { $0.quotaProject = project }
+        let bucket = "swift-cloud-assets-\(tokenize(project))"
+        // Never bootstrap or write. A missing bucket must not make this test pass.
+        let owned = try await HomeStorage(clientOptions: options).projectOwnsBucket(bucket, projectID: project)
+        try #require(owned, "The project must already have a Swift Cloud home bucket")
+
+        let home = GCP.Home(projectID: project, clientOptions: options)
+        let stage = "read-test-\(UUID().uuidString.lowercased())"
+        do {
+            let _: Item = try await home.getItem(fileName: "missing", with: makeContext(stage: stage))
+            Issue.record("A random object unexpectedly exists")
+        } catch GCP.Home.Error.itemNotFound(let name, let object) {
+            #expect(name == bucket)
+            #expect(object == "test/\(stage)/missing.json")
+        }
+    }
+
     @Test("Home creates a private project bucket and round-trips existing JSON paths")
     func roundTrip() async throws {
         let recorder = HomeStorageRecorder()
@@ -140,6 +163,47 @@ struct GCPHomeTests {
         #expect(!home.isItemNotFoundError(ReadObjectError.requestError(.http(.init(httpStatusCode: 404)))))
     }
 
+    @Test("A media download 404 requires a typed metadata confirmation for the same object")
+    func missingMediaObject() async throws {
+        let recorder = HomeStorageRecorder(
+            metadataError: ReadObjectError.requestError(.http(.init(httpStatusCode: 404))),
+            confirmationError: RequestError.service(.init(code: .notFound, message: "Missing object"))
+        )
+        let home = home(recorder)
+        let context = makeContext()
+        try await home.pullState(context: context)
+        _ = try await home.passphrase(with: context)
+        #expect(recorder.metadataRequests.map(\.object) == ["test/testing/state.json", passphrasePath])
+        #expect(recorder.metadataRequests.allSatisfy { $0.bucket == "projects/_/buckets/\(bucket)" })
+        #expect(recorder.writes.count == 1)
+        #expect(recorder.writes.first?.options.preconditions?.ifGenerationMatch == 0)
+        #expect(recorder.reads.allSatisfy { $0.cancelled })
+    }
+
+    @Test("A second HTTP 404 or a failed metadata check cannot establish absence", arguments: 0..<3)
+    func failedMediaConfirmation(scenario: Int) async {
+        let failure: RequestError =
+            switch scenario {
+            case 0: .http(.init(httpStatusCode: 404))
+            case 1: .service(.init(code: .permissionDenied, message: "Forbidden"))
+            default: .service(.init(code: .cancelled, message: "Cancelled"))
+            }
+        let recorder = HomeStorageRecorder(
+            metadataError: ReadObjectError.requestError(.http(.init(httpStatusCode: 404))),
+            confirmationError: failure
+        )
+        let home = home(recorder)
+        do {
+            _ = try await home.passphrase(with: makeContext())
+            Issue.record("Expected metadata check failure")
+        } catch {
+            #expect(!home.isItemNotFoundError(error))
+            #expect((error is CancellationError) == (scenario == 2))
+        }
+        #expect(recorder.metadataRequests.count == 1)
+        #expect(recorder.writes.isEmpty)
+    }
+
     @Test("Authentication, transport and proxy failures cannot initialize state", arguments: 0..<4)
     func initialFailureIsFailClosed(scenario: Int) async {
         let failure: any Error =
@@ -165,16 +229,19 @@ struct GCPHomeTests {
             #expect(!home.isItemNotFoundError(error))
         }
         #expect(recorder.writes.isEmpty)
+        #expect(recorder.metadataRequests.count == (scenario == 2 ? 2 : 0))
         #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
     }
 
-    @Test("Errors after initial metadata never mean absent state", arguments: [false, true])
-    func bodyFailureIsFailClosed(checksumFailure: Bool) async throws {
+    @Test("Errors after initial metadata never mean absent state", arguments: 0..<3)
+    func bodyFailureIsFailClosed(scenario: Int) async throws {
         let existing = try JSONEncoder().encode(["password": "existing"])
         let failure: any Error =
-            checksumFailure
-            ? ReadObjectError.checksumMismatch(expected: "a", actual: "b", algorithm: "CRC32C")
-            : ReadObjectError.requestError(.service(.init(code: .notFound, message: "Generation disappeared")))
+            switch scenario {
+            case 0: ReadObjectError.checksumMismatch(expected: "a", actual: "b", algorithm: "CRC32C")
+            case 1: ReadObjectError.requestError(.service(.init(code: .notFound, message: "Generation disappeared")))
+            default: ReadObjectError.requestError(.http(.init(httpStatusCode: 404)))
+            }
         let recorder = HomeStorageRecorder(objects: [passphrasePath: existing], bodyError: failure)
         let home = home(recorder)
         do {
@@ -183,6 +250,7 @@ struct GCPHomeTests {
         } catch {
             #expect(!home.isItemNotFoundError(error))
         }
+        #expect(recorder.metadataRequests.isEmpty)
         #expect(recorder.writes.isEmpty)
         #expect(recorder.reads.allSatisfy { handle in handle.cancelled })
     }

@@ -1,3 +1,5 @@
+import Foundation
+
 public enum Docker {}
 
 extension Docker {
@@ -43,11 +45,18 @@ extension Docker.Dockerfile {
 
 extension Docker.Dockerfile {
     private static func formatCommandArguments(_ arguments: [String]) -> String {
-        arguments
-            .map { "\"\($0)\"" }
-            .joined(separator: ", ")
+        // Docker's exec form is JSON. Invalid quoting can silently select
+        // the shell form and change how the runtime receives the arguments.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return arguments.map { argument in
+            guard let data = try? encoder.encode(argument) else {
+                preconditionFailure("Unable to encode Docker command argument")
+            }
+            return String(decoding: data, as: UTF8.self)
+        }.joined(separator: ", ")
     }
-    
+
     public static func awsLambda(
         targetName: String,
         architecture: Architecture = .current,
@@ -57,19 +66,19 @@ extension Docker.Dockerfile {
         let swiftBuildDirectory = swiftBuildDirectory ?? architecture.swiftBuildLinuxDirectory
 
         return """
-        FROM \(runtimeBaseImage)
+            FROM \(runtimeBaseImage)
 
-        COPY ./.build/\(swiftBuildDirectory)/release/\(targetName) /var/runtime/bootstrap
-        COPY ./.build/\(swiftBuildDirectory)/release/*.resources /var/runtime/
+            COPY ./.build/\(swiftBuildDirectory)/release/\(targetName) /var/runtime/bootstrap
+            COPY ./.build/\(swiftBuildDirectory)/release/*.resources /var/runtime/
 
-        # Copy directories if they exist
-        COPY ./Content* /var/task/Content
-        COPY ./Public* /var/task/Public
-        COPY ./Resources* /var/task/Resources
-        COPY ./Output* /var/task/Output
+            # Copy directories if they exist
+            COPY ./Content* /var/task/Content
+            COPY ./Public* /var/task/Public
+            COPY ./Resources* /var/task/Resources
+            COPY ./Output* /var/task/Output
 
-        CMD [ "\(targetName)" ]
-        """
+            CMD [ "\(targetName)" ]
+            """
     }
 
     public static func amazonLinux(
@@ -94,26 +103,26 @@ extension Docker.Dockerfile {
         let commandArguments = formatCommandArguments(arguments)
 
         return """
-        FROM amazonlinux:2
+            FROM amazonlinux:2
 
-        WORKDIR /app/
+            WORKDIR /app/
 
-        COPY ./.build/\(architecture.swiftBuildLinuxDirectory)/release/\(targetName) .
-        COPY ./.build/\(architecture.swiftBuildLinuxDirectory)/release/*.resources .
+            COPY ./.build/\(architecture.swiftBuildLinuxDirectory)/release/\(targetName) .
+            COPY ./.build/\(architecture.swiftBuildLinuxDirectory)/release/*.resources .
 
-        # Copy directories if they exist
-        COPY ./Content* /app/Content
-        COPY ./Public* /app/Public
-        COPY ./Resources* /app/Resources
-        COPY ./Output* /app/Output
+            # Copy directories if they exist
+            COPY ./Content* /app/Content
+            COPY ./Public* /app/Public
+            COPY ./Resources* /app/Resources
+            COPY ./Output* /app/Output
 
-        ENV SWIFT_BACKTRACE=enable=yes,sanitize=yes,threads=all,images=all,interactive=no,swift-backtrace=./swift-backtrace-static
+            ENV SWIFT_BACKTRACE=enable=yes,sanitize=yes,threads=all,images=all,interactive=no,swift-backtrace=./swift-backtrace-static
 
-        EXPOSE \(port)
+            EXPOSE \(port)
 
-        ENTRYPOINT [ "./\(targetName)" ]
-        CMD [\(commandArguments)]
-        """
+            ENTRYPOINT [ "./\(targetName)" ]
+            CMD [\(commandArguments)]
+            """
     }
 
     public static func ubuntu(
@@ -140,34 +149,34 @@ extension Docker.Dockerfile {
         let swiftBuildDirectory = swiftBuildDirectory ?? architecture.swiftBuildLinuxDirectory
 
         return """
-        FROM ubuntu:noble
+            FROM ubuntu:noble
 
-        RUN export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true \
-            && apt-get -q update \
-            && apt-get -q dist-upgrade -y \
-            && apt-get -q install -y \
-            libjemalloc2 \
-            ca-certificates \
-            tzdata \
-            libcurl4
+            RUN export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true \
+                && apt-get -q update \
+                && apt-get -q dist-upgrade -y \
+                && apt-get -q install -y \
+                libjemalloc2 \
+                ca-certificates \
+                tzdata \
+                libcurl4
 
-        WORKDIR /app/
+            WORKDIR /app/
 
-        COPY ./.build/\(swiftBuildDirectory)/release/\(targetName) .
-        COPY ./.build/\(swiftBuildDirectory)/release/*.resources .
+            COPY ./.build/\(swiftBuildDirectory)/release/\(targetName) .
+            COPY ./.build/\(swiftBuildDirectory)/release/*.resources .
 
-        # Copy directories if they exist
-        COPY ./Content* /app/Content
-        COPY ./Public* /app/Public
-        COPY ./Resources* /app/Resources
-        COPY ./Output* /app/Output
+            # Copy directories if they exist
+            COPY ./Content* /app/Content
+            COPY ./Public* /app/Public
+            COPY ./Resources* /app/Resources
+            COPY ./Output* /app/Output
 
-        ENV SWIFT_BACKTRACE=enable=yes,sanitize=yes,threads=all,images=all,interactive=no,swift-backtrace=./swift-backtrace-static
+            ENV SWIFT_BACKTRACE=enable=yes,sanitize=yes,threads=all,images=all,interactive=no,swift-backtrace=./swift-backtrace-static
 
-        EXPOSE \(port)
+            EXPOSE \(port)
 
-        ENTRYPOINT [ "./\(targetName)" ]
-        CMD [\(commandArguments)]
-        """
+            ENTRYPOINT [ "./\(targetName)" ]
+            CMD [\(commandArguments)]
+            """
     }
 }

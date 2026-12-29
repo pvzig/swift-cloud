@@ -12,6 +12,9 @@ extension GCP {
             bucket.output.keyPath("url")
         }
 
+        /// - Parameter softDeleteRetention: Leave nil for the service default.
+        ///   Use 7 to 90 days in whole seconds, or zero to disable recovery of
+        ///   newly deleted objects. Independent of versioning and forceDestroy.
         public init(
             _ name: String,
             location: Region? = nil,
@@ -19,10 +22,19 @@ extension GCP {
             versioningEnabled: Bool = false,
             publicReadAccess: Bool = false,
             forceDestroy: Bool? = nil,
+            softDeleteRetention: Duration? = nil,
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
             let projectID = GCP.projectID(options: options, context: context)
+            let softDeletePolicy = softDeleteRetention.map { duration in
+                let (seconds, attoseconds) = duration.components
+                precondition(
+                    attoseconds == 0 && (seconds == 0 || (604_800...7_776_000).contains(seconds)),
+                    "softDeleteRetention must be zero or between 7 and 90 days in whole seconds"
+                )
+                return ["retentionDurationSeconds": seconds]
+            }
             bucket = Resource(
                 name: name,
                 type: "gcp:storage:Bucket",
@@ -34,6 +46,7 @@ extension GCP {
                     "uniformBucketLevelAccess": true,
                     "publicAccessPrevention": publicReadAccess ? "inherited" : "enforced",
                     "versioning": ["enabled": versioningEnabled],
+                    "softDeletePolicy": softDeletePolicy,
                     // Outside production, removing a stage deletes its objects too,
                     // matching AWS buckets; production buckets must be emptied first.
                     "forceDestroy": forceDestroy ?? !context.isProduction,

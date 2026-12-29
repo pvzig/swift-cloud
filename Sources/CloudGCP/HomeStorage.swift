@@ -82,10 +82,16 @@ actor HomeStorage {
                 _ = try await download.metadata
             } catch {
                 try Self.propagateCancellation(error)
-                if case ReadObjectError.requestError(.service(let serviceError)) = error,
-                    serviceError.code == .notFound
-                {
+                switch error {
+                case ReadObjectError.requestError(.service(let serviceError)) where serviceError.code == .notFound:
                     throw GCP.Home.Error.itemNotFound(bucket: bucket, object: object)
+                case ReadObjectError.requestError(.http(let details)) where details.httpStatusCode == 404:
+                    // GCS media downloads can return an unstructured 404. A proxy
+                    // can do the same, so confirm absence through the metadata RPC
+                    // before allowing a new passphrase or an empty stack.
+                    try await confirmMissingObject(bucket: bucket, object: object)
+                default:
+                    break
                 }
                 throw error
             }
@@ -100,6 +106,24 @@ actor HomeStorage {
             return data
         } onCancel: {
             download.cancel()
+        }
+    }
+
+    private func confirmMissingObject(bucket: String, object: String) async throws {
+        do {
+            _ = try await control().getObject(
+                request: .init().with {
+                    $0.bucket = "projects/_/buckets/\(bucket)"
+                    $0.object = object
+                }
+            )
+            try Task.checkCancellation()
+        } catch {
+            try Self.propagateCancellation(error)
+            if case RequestError.service(let serviceError) = error, serviceError.code == .notFound {
+                throw GCP.Home.Error.itemNotFound(bucket: bucket, object: object)
+            }
+            throw error
         }
     }
 

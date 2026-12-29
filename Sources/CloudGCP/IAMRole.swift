@@ -26,6 +26,7 @@ extension GCP.IAMRole {
     public static let runJobsExecutorWithOverrides: Self = "roles/run.jobsExecutorWithOverrides"
     public static let secretAccessor: Self = "roles/secretmanager.secretAccessor"
     public static let serviceAccountTokenCreator: Self = "roles/iam.serviceAccountTokenCreator"
+    public static let serviceAccountUser: Self = "roles/iam.serviceAccountUser"
     public static let serviceController: Self = "roles/servicemanagement.serviceController"
     public static let spannerDatabaseUser: Self = "roles/spanner.databaseUser"
     public static let traceAgent: Self = "roles/cloudtrace.agent"

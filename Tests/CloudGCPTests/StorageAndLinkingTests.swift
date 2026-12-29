@@ -74,6 +74,26 @@ struct StorageAndLinkingTests {
         }
     }
 
+    @Test("Bucket soft delete retention is independent of forceDestroy", arguments: [0, 604_800, 7_776_000])
+    func bucketSoftDelete(seconds: Int) throws {
+        let bucket = GCP.Bucket(
+            "scratch", forceDestroy: false, softDeleteRetention: .seconds(seconds), context: makeContext())
+        let properties = try properties(of: bucket.bucket)
+        #expect(properties["forceDestroy"] as? Bool == false)
+        let policy = try #require(properties["softDeletePolicy"] as? [String: Int])
+        #expect(policy["retentionDurationSeconds"] == seconds)
+    }
+
+    @Test("A bucket cannot request a retention window shorter than seven days or fractional seconds")
+    func invalidBucketRetention() async {
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.Bucket("scratch", softDeleteRetention: .seconds(604_799), context: makeContext())
+        }
+        await #expect(processExitsWith: .failure) {
+            _ = GCP.Bucket("scratch", softDeleteRetention: .milliseconds(1), context: makeContext())
+        }
+    }
+
     @Test("Bucket and secret use private-by-default resource settings")
     func privateDefaults() throws {
         let context = makeContext(stage: "production")
@@ -184,7 +204,48 @@ struct StorageAndLinkingTests {
         ).link(queue)
         let producerDependencies =
             producer.service.pulumiProjectResources().values.first?.options?.dependsOn ?? []
-        #expect(producerDependencies.map(\.description) == ["${testing-jobs-enqueuer-producer-service-account}"])
+        let actAs = dispatcher.serviceAccountRole(.serviceAccountUser, to: producer.gcpServiceAccount.member)
+        #expect(
+            producerDependencies.map(\.description) == [
+                "${testing-jobs-enqueuer-producer-service-account}",
+                actAs.output.description,
+            ])
+        let grant = try properties(of: actAs)
+        #expect(grant["role"] as? String == "roles/iam.serviceAccountUser")
+        #expect(grant["serviceAccountId"] as? String == "${testing-dispatcher-service-account.name}")
+        #expect(grant["member"] as? String == "serviceAccount:${testing-producer-service-account.email}")
+    }
+
+    @Test("Authenticated queues share one actAs grant per producer and dispatcher")
+    func taskDispatcherPermissions() throws {
+        let context = makeContext()
+        let producer = GCP.ServiceAccount("producer", context: context)
+        let dispatcher = GCP.ServiceAccount("dispatcher", context: context)
+        let plain = GCP.TaskQueue("plain", context: context).allowEnqueuing(from: producer)
+        #expect(plain.accessGrants(to: producer).count == 1)
+        #expect(!context.store.resources.contains { $0.type == "gcp:serviceaccount:IAMMember" })
+
+        let target = GCP.TaskQueue.Target.oidc(serviceAccount: dispatcher, audience: "https://example.test")
+        for name in ["first", "second"] {
+            let queue = GCP.TaskQueue(name, target: target, context: context).allowEnqueuing(from: producer)
+            #expect(queue.accessGrants(to: producer).count == 2)
+        }
+        #expect(context.store.resources.filter { $0.type == "gcp:cloudtasks:QueueIamMember" }.count == 3)
+        let grants = context.store.resources.filter { $0.type == "gcp:serviceaccount:IAMMember" }
+        #expect(grants.count == 1)
+        #expect(!context.store.resources.contains { $0.type == "gcp:projects:IAMMember" })
+    }
+
+    @Test("Cloud Tasks rejects a dispatcher from another project")
+    func differentProjectDispatcher() async {
+        await #expect(processExitsWith: .failure) {
+            let context = makeContext()
+            let dispatcher = GCP.ServiceAccount("dispatcher", context: context)
+            let provider = GCP.Provider("other", projectID: "different-project", context: context)
+            _ = GCP.TaskQueue(
+                "queue", target: .oidc(serviceAccount: dispatcher, audience: "https://example.test"),
+                options: .init(provider: provider), context: context)
+        }
     }
 
     @Test("linkTo grants access and injects environment metadata")

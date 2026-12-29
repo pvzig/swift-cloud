@@ -39,6 +39,7 @@ struct GatewayAndEventingTests {
         #expect(context.store.resources.contains { $0.type == "gcp:serviceaccount:IAMMember" } == false)
         let gatewayProperties = try properties(type: "gcp:apigateway:Gateway", in: context)
         #expect(gatewayProperties["gatewayId"] as? String == "testing-public-api")
+        #expect(gateway.gateway.dependsOn?.contains { $0.resource.type == "gcp:cloudrunv2:ServiceIamMember" } == true)
     }
 
     @Test("API Gateway encodes gRPC descriptors and managed service configuration")
@@ -87,7 +88,7 @@ struct GatewayAndEventingTests {
             context: context
         )
         let transport = GCP.Topic("eventarc-transport", context: context)
-        _ = GCP.EventarcTrigger(
+        let toService = GCP.EventarcTrigger(
             "message-published",
             eventType: "google.cloud.pubsub.topic.v1.messagePublished",
             target: .cloudRun(service, path: "/events"),
@@ -95,14 +96,14 @@ struct GatewayAndEventingTests {
             transportTopic: transport,
             context: context
         )
-        _ = GCP.EventarcTrigger(
+        let toWorkflow = GCP.EventarcTrigger(
             "workflow-event",
             eventType: "google.cloud.pubsub.topic.v1.messagePublished",
             target: .workflow("projects/example-project/locations/us-east1/workflows/processor"),
             serviceAccount: workflowIdentity,
             context: context
         )
-        _ = GCP.TaskQueue(
+        let tasks = GCP.TaskQueue(
             "background",
             rateLimits: .init(
                 maximumConcurrentDispatches: 20,
@@ -121,6 +122,9 @@ struct GatewayAndEventingTests {
         ).allowEnqueuing(from: producerIdentity)
 
         let trigger = try properties(type: "gcp:eventarc:Trigger", in: context)
+        #expect(trigger["eventDataContentType"] as? String == nil)
+        #expect(toService.trigger.dependsOn?.contains { $0.resource.type == "gcp:cloudrunv2:ServiceIamMember" } == true)
+        #expect(toWorkflow.trigger.dependsOn?.contains { $0.resource.chosenName.contains("workflows-invoker") } == true)
         let criteria = try #require(trigger["matchingCriterias"] as? [[String: Any]])
         #expect(criteria.count == 1)
         #expect(criteria.contains { $0["attribute"] as? String == "type" })
@@ -134,6 +138,16 @@ struct GatewayAndEventingTests {
         #expect(limits["maxConcurrentDispatches"] as? Int == 20)
         #expect(limits["maxDispatchesPerSecond"] as? Double == 50)
         let target = try #require(queue["httpTarget"] as? [String: Any])
+        let route = try #require(target["uriOverride"] as? [String: Any])
+        #expect(route["scheme"] as? String == "HTTPS")
+        #expect(route["port"] as? String == "443")
+        #expect(route["uriOverrideEnforceMode"] as? String == "ALWAYS")
+        let host = try #require(route["host"] as? [String: Any])
+        let select = try #require(host["fn::select"] as? [Any])
+        #expect(select.first as? Int == 2)
+        let split = try #require(select.last as? [String: [String]])
+        #expect(split["fn::split"] == ["/", service.url.description])
+        #expect(tasks.queue.dependsOn?.first?.resource.chosenName == "worker-invoker-task-dispatcher-service-account")
         let token = try #require(target["oidcToken"] as? [String: Any])
         #expect(token["audience"] as? String == "${testing-worker.uri}")
         let taskRetry = try #require(queue["retryConfig"] as? [String: Any])
@@ -155,6 +169,33 @@ struct GatewayAndEventingTests {
                     && $0.chosenName.contains("roles-workflows-invoker")
             }
         )
+    }
+
+    @Test("A generic OIDC queue leaves the destination up to each task")
+    func authenticationOnlyQueue() throws {
+        let context = makeContext()
+        let dispatcher = GCP.ServiceAccount("dispatcher", context: context)
+        let queue = GCP.TaskQueue(
+            "tasks", target: .oidc(serviceAccount: dispatcher, audience: "https://example.test"), context: context)
+        let target = try #require(try properties(of: queue.queue)["httpTarget"] as? [String: Any])
+        #expect(target["uriOverride"] == nil)
+        #expect(queue.queue.dependsOn == nil)
+        #expect(context.store.resources.allSatisfy { $0.type != "gcp:cloudrunv2:ServiceIamMember" })
+    }
+
+    @Test("Pub/Sub Eventarc triggers cannot request protobuf delivery")
+    func pubSubContentType() async {
+        await #expect(processExitsWith: .failure) {
+            let context = makeContext()
+            _ = GCP.EventarcTrigger(
+                "events",
+                eventType: "google.cloud.pubsub.topic.v1.messagePublished",
+                target: .workflow("projects/example-project/locations/us-east1/workflows/processor"),
+                serviceAccount: GCP.ServiceAccount("receiver", context: context),
+                contentType: .protobuf,
+                context: context
+            )
+        }
     }
 
     @Test("Custom Eventarc transport topics require Pub/Sub events")
@@ -301,6 +342,8 @@ struct GatewayAndEventingTests {
                 && $0.chosenName.contains("roles-eventarc-event-receiver")
         }
         #expect(grants.count == 1)
+        let storageTrigger = try properties(type: "gcp:eventarc:Trigger", in: context)
+        #expect(storageTrigger["eventDataContentType"] as? String == "application/json")
         let storagePublishers = context.store.resources.filter {
             $0.type == "gcp:projects:IAMMember"
                 && $0.chosenName == "storage-service-agent-roles-pubsub-publisher-project-role"

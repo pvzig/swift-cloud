@@ -44,9 +44,14 @@ extension GCP {
             )
             rateLimits.validate()
             retry.validate()
-            target?.grantInvocation()
             self.target = target
             let projectID = GCP.projectID(options: options, context: context)
+            if let target {
+                precondition(
+                    target.dispatcher.projectID == projectID,
+                    "Cloud Tasks requires the OIDC service account to belong to the queue's project"
+                )
+            }
             let region = GCP.resolvedRegion(location, options: options, context: context)
             self.location = region
             // Cloud Tasks reserves a deleted queue's name for about three days, so
@@ -76,7 +81,8 @@ extension GCP {
                     ],
                 ],
                 options: options,
-                context: context
+                context: context,
+                dependsOn: target?.invocationGrant.map { [$0] }
             )
         }
     }
@@ -165,17 +171,33 @@ extension GCP.TaskQueue {
     }
 
     public enum Target: Sendable {
+        /// Routes every task to this service over HTTPS, preserving its path and query.
         case cloudRun(GCP.CloudRunService, serviceAccount: GCP.ServiceAccount)
+        /// Sets only the authentication token. The task controls the destination.
         case oidc(serviceAccount: GCP.ServiceAccount, audience: any Input<String>)
+
+        fileprivate var dispatcher: GCP.ServiceAccount {
+            switch self {
+            case .cloudRun(_, let account), .oidc(let account, _): account
+            }
+        }
 
         fileprivate var properties: AnyEncodable {
             switch self {
             case .cloudRun(let service, let serviceAccount):
                 [
+                    // An OIDC audience alone does not constrain where Cloud Tasks
+                    // sends the token. Pin the origin and let tasks choose a path.
+                    "uriOverride": [
+                        "scheme": "HTTPS",
+                        "host": ["fn::select": [2, ["fn::split": ["/", service.url]]]],
+                        "port": "443",
+                        "uriOverrideEnforceMode": "ALWAYS",
+                    ],
                     "oidcToken": [
                         "serviceAccountEmail": serviceAccount.email,
                         "audience": service.url,
-                    ]
+                    ],
                 ]
             case .oidc(let serviceAccount, let audience):
                 [
@@ -187,21 +209,23 @@ extension GCP.TaskQueue {
             }
         }
 
-        fileprivate func grantInvocation() {
+        fileprivate var invocationGrant: Resource? {
             switch self {
             case .cloudRun(let service, let serviceAccount):
-                service.allowInvocation(from: serviceAccount)
+                service.invocationGrant(to: serviceAccount)
             case .oidc:
-                break
+                nil
             }
         }
     }
 }
 
 extension GCP.TaskQueue {
+    /// Grants enqueue access and, for an authenticated queue, permission to
+    /// act as its dispatcher. Use a dedicated dispatcher with minimal permissions.
     @discardableResult
     public func allowEnqueuing(from serviceAccount: GCP.ServiceAccount) -> Self {
-        _ = enqueuerGrant(for: serviceAccount)
+        _ = accessGrants(to: serviceAccount)
         return self
     }
 
@@ -250,6 +274,11 @@ extension GCP.TaskQueue: GCPLinkable {
     }
 
     public func accessGrants(to serviceAccount: GCP.ServiceAccount) -> [any ResourceProvider] {
-        [enqueuerGrant(for: serviceAccount)]
+        let enqueue = enqueuerGrant(for: serviceAccount)
+        guard let target else { return [enqueue] }
+        // CreateTask checks actAs even when the queue supplies the OIDC token.
+        // Scope it to this dispatcher, shared across queues with the same producer.
+        let actAs = target.dispatcher.serviceAccountRole(.serviceAccountUser, to: serviceAccount.member)
+        return [enqueue, actAs]
     }
 }

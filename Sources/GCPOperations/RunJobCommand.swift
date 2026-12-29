@@ -1,5 +1,6 @@
 import ArgumentParser
 import GoogleCloudRunV2
+import GoogleGax
 
 struct RunJobCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -14,7 +15,16 @@ struct RunJobCommand: AsyncParsableCommand {
         let client = try JobsClient(options.location.clientOptions)
         let request = RunJobRequest().with { $0.name = options.name }
         if wait {
-            let execution = try await client.runJobPollingUntilDone(request: request)
+            // The SDK normally backs off to five minutes between polls. Keep
+            // the interactive CLI responsive even when a job takes a while.
+            let polling = ExponentialBackoffConfig().with {
+                $0.initialDelay = .seconds(1)
+                $0.maximumDelay = .seconds(10)
+            }
+            let execution = try await client.runJobPollingUntilDone(
+                request: request,
+                options: .init().with { $0.pollingBackoffPolicy = ExponentialBackoff(clamping: polling) }
+            )
             print(execution.name)
             print(
                 "Tasks: \(execution.succeededCount) succeeded, \(execution.failedCount) failed, \(execution.cancelledCount) cancelled"

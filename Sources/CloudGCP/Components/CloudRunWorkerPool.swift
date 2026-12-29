@@ -31,7 +31,7 @@ extension GCP {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            CloudRunService.validateResourceLimits(cpu: cpu, memory: memory)
+            CloudRunService.validateResourceLimits(cpu: cpu, memory: memory, alwaysAllocated: true)
             scaling.validate()
             CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
             let region = CloudRunService.resolvedRegion(location, vpc: vpc, options: options, context: context)
@@ -47,6 +47,7 @@ extension GCP {
                     "name": tokenize(context.gcpStage, name, maxLength: 49),
                     "location": region.rawValue,
                     "deletionProtection": deletionProtection,
+                    "launchStage": scaling.launchStage,
                     "scaling": scaling.properties,
                     "template": [
                         "serviceAccount": AnyEncodable(serviceAccount?.email),
@@ -82,8 +83,23 @@ extension GCP {
 
 extension GCP.CloudRunWorkerPool {
     public enum Scaling: Sendable {
-        case automatic(minimumInstances: Int = 0, maximumInstances: Int)
+        /// Cloud Run's preview requires at least one instance. Pulumi GCP
+        /// 9.33.0 also sends manualInstanceCount=0, which the API rejects
+        /// even when that field is omitted from the Swift definition.
+        @available(
+            *, deprecated,
+            message:
+                "Pulumi GCP cannot deploy automatic worker scaling. Use .manual(instanceCount:) until the provider supports it."
+        )
+        case automatic(minimumInstances: Int = 1, maximumInstances: Int)
         case manual(instanceCount: Int)
+
+        fileprivate var launchStage: String? {
+            switch self {
+            case .automatic: "BETA"
+            case .manual: nil
+            }
+        }
 
         fileprivate var properties: AnyEncodable {
             switch self {
@@ -104,7 +120,7 @@ extension GCP.CloudRunWorkerPool {
         fileprivate func validate() {
             switch self {
             case .automatic(let minimumInstances, let maximumInstances):
-                precondition(minimumInstances >= 0, "minimumInstances must not be negative")
+                precondition(minimumInstances >= 1, "CPU autoscaling requires at least one worker instance")
                 precondition(maximumInstances >= 1, "maximumInstances must be at least one")
                 precondition(
                     minimumInstances <= maximumInstances,

@@ -58,9 +58,7 @@ extension GCP {
             // permission it needs through roles/apigateway.serviceAgent. The
             // deploying identity needs roles/iam.serviceAccountUser on
             // `serviceAccount` to attach it to the configuration.
-            for backend in backends {
-                backend.allowInvocation(from: serviceAccount)
-            }
+            let invocations = backends.map { $0.invocationGrant(to: serviceAccount) }
 
             configuration = Resource(
                 name: "\(name)-configuration",
@@ -105,7 +103,7 @@ extension GCP {
                 ],
                 options: options,
                 context: context,
-                dependsOn: [configuration]
+                dependsOn: [configuration] + invocations
             )
         }
     }

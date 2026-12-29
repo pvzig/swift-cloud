@@ -79,8 +79,43 @@ struct SQLDatabaseTests {
         let grants = context.store.resources.filter { $0.type == "gcp:projects:IAMMember" }
         #expect(grants.count == 2)
         for grant in grants {
-            #expect(try properties(of: grant)["project"] as? String == "data-project")
+            let values = try properties(of: grant)
+            #expect(values["project"] as? String == "data-project")
+            let condition = try #require(values["condition"] as? [String: String])
+            #expect(
+                condition["expression"] == #"resource.name == "projects/data-project/instances/${testing-main.name}""#)
         }
+    }
+
+    @Test("Cloud SQL link grants are restricted to each primary and replica and reused per identity")
+    func instanceGrants() throws {
+        let context = makeContext()
+        let identity = GCP.ServiceAccount("backend", context: context)
+        let main = GCP.SQLDatabase("main", readReplicaCount: 1, context: context)
+        let archive = GCP.SQLDatabase("archive", context: context)
+        main.allowConnections(from: identity)
+        let job = GCP.CloudRunJob("worker", image: "example", serviceAccount: identity, context: context)
+            .link(main, archive)
+
+        let grants = context.store.resources.filter { $0.type == "gcp:projects:IAMMember" }
+        let dependencies = Set((job.job.pulumiDefinition.options?.dependsOn ?? []).map(\.description))
+        #expect(grants.count == 6)
+        var expressions: [String: Set<String>] = [:]
+        for grant in grants {
+            #expect(dependencies.contains(grant.output.description))
+            let values = try properties(of: grant)
+            #expect(values["member"] as? String == identity.member.description)
+            let role = try #require(values["role"] as? String)
+            let condition = try #require(values["condition"] as? [String: String])
+            let expression = try #require(condition["expression"])
+            expressions[role, default: []].insert(expression)
+        }
+        let allowed: Set<String> = [
+            #"resource.name == "projects/example-project/instances/${testing-main.name}""#,
+            #"resource.name == "projects/example-project/instances/${testing-main-read-replica-1.name}""#,
+            #"resource.name == "projects/example-project/instances/${testing-archive.name}""#,
+        ]
+        #expect(expressions == ["roles/cloudsql.client": allowed, "roles/cloudsql.instanceUser": allowed])
     }
 
     @Test(
@@ -160,6 +195,9 @@ struct SQLDatabaseTests {
         #expect(roles.count == 1)
         let grant = try properties(type: "gcp:projects:IAMMember", in: context)
         #expect(grant["role"] as? String == "roles/cloudsql.client")
+        let condition = try #require(grant["condition"] as? [String: String])
+        #expect(
+            condition["expression"] == #"resource.name == "projects/example-project/instances/${testing-main.name}""#)
     }
 
     @Test("Cloud SQL rejects configurations without a viable network path")

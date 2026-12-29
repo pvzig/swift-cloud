@@ -50,7 +50,7 @@ struct SchedulerTests {
             image: "us-docker.pkg.dev/example/worker:latest",
             context: context
         )
-        _ = GCP.SchedulerJob(
+        let schedule = GCP.SchedulerJob(
             "worker-tick",
             schedule: "*/5 * * * *",
             target: .cloudRun(
@@ -77,7 +77,23 @@ struct SchedulerTests {
         #expect(retry["retryCount"] as? Int == 3)
         #expect(retry["minBackoffDuration"] as? String == "0.500s")
         #expect(retry["maxBackoffDuration"] as? String == "1.250s")
-        #expect(context.store.resources.contains { $0.type == "gcp:cloudrunv2:ServiceIamMember" })
+        let grant = try resource(type: "gcp:cloudrunv2:ServiceIamMember", in: context)
+        #expect(schedule.job.dependsOn?.contains { $0.resource.chosenName == grant.chosenName } == true)
+    }
+
+    @Test("Cloud Run request paths cannot change the authenticated destination")
+    func cloudRunRequestPath() throws {
+        let context = makeContext()
+        let identity = GCP.ServiceAccount("scheduler", context: context)
+        let service = GCP.CloudRunService("worker", image: "test", context: context)
+        let job = GCP.SchedulerJob(
+            "worker-tick", schedule: "* * * * *",
+            target: .cloudRun(service, path: "@example.com/run?mode=${MODE}", serviceAccount: identity),
+            context: context
+        )
+        let properties = try properties(of: job.job)
+        let target = try #require(properties["httpTarget"] as? [String: Any])
+        #expect(target["uri"] as? String == "${testing-worker.uri}/@example.com/run?mode=$${MODE}")
     }
 
     @Test("Building a target does not grant access until a job schedules it")

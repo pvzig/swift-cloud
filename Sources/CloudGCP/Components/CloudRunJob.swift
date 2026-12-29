@@ -54,7 +54,7 @@ extension GCP {
                 (.seconds(1)...Duration.seconds(604_800)).contains(timeout),
                 "timeout must be between 1 second and 7 days"
             )
-            CloudRunService.validateResourceLimits(cpu: cpu, memory: memory)
+            CloudRunService.validateResourceLimits(cpu: cpu, memory: memory, alwaysAllocated: true)
             CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
             let region = CloudRunService.resolvedRegion(location, vpc: vpc, options: options, context: context)
 
@@ -124,7 +124,7 @@ extension GCP.CloudRunJob {
         return self
     }
 
-    private func executionGrant(
+    func executionGrant(
         to serviceAccount: GCP.ServiceAccount,
         withOverrides: Bool = false
     ) -> Resource {

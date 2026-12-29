@@ -39,6 +39,7 @@ extension GCP {
             iamAuthenticationEnabled: Bool = true,
             vpc: VPC? = nil,
             publicIPv4: Bool? = nil,
+            sslMode: SSLMode? = nil,
             readReplicaCount: Int = 0,
             deletionProtection: Bool? = nil,
             options: Resource.Options? = nil,
@@ -90,6 +91,7 @@ extension GCP {
                         "ipv4Enabled": ipv4Enabled,
                         "privateNetwork": AnyEncodable(vpc?.network.id),
                         "enablePrivatePathForGoogleCloudServices": vpc != nil,
+                        "sslMode": AnyEncodable(sslMode?.rawValue),
                     ],
                 ]
                 if primary {
@@ -176,6 +178,14 @@ extension GCP {
 }
 
 extension GCP.SQLDatabase {
+    /// Connection security for the primary and all read replicas. Omitting
+    /// the mode leaves Cloud SQL's default in effect.
+    public enum SSLMode: String, Sendable {
+        case allowUnencryptedAndEncrypted = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
+        case encryptedOnly = "ENCRYPTED_ONLY"
+        case trustedClientCertificateRequired = "TRUSTED_CLIENT_CERTIFICATE_REQUIRED"
+    }
+
     public struct Engine: Sendable {
         public let databaseVersion: String
         public let port: Int
@@ -244,7 +254,8 @@ extension GCP.SQLDatabase {
 }
 
 extension GCP.SQLDatabase {
-    /// Grants the Cloud Run identity permission to use the Cloud SQL connector.
+    /// Grants the identity connector access to this instance and its read replicas.
+    /// Database privileges, such as table access, are managed inside Cloud SQL.
     @discardableResult
     public func allowConnections(from serviceAccount: GCP.ServiceAccount) -> Self {
         _ = connectionAccessGrants(for: serviceAccount)
@@ -254,9 +265,26 @@ extension GCP.SQLDatabase {
     private func connectionAccessGrants(
         for serviceAccount: GCP.ServiceAccount
     ) -> [any ResourceProvider] {
-        var grants: [any ResourceProvider] = [serviceAccount.projectRole(.cloudSQLClient, on: instance)]
+        // Both roles are granted through project IAM. Without a condition, a
+        // link to one database authorizes connections to every instance in it.
+        var grants: [any ResourceProvider] = []
+        let roles: [GCP.IAMRole] =
+            iamAuthenticationEnabled ? [.cloudSQLClient, .cloudSQLInstanceUser] : [.cloudSQLClient]
+        for target in [instance] + readReplicas {
+            for role in roles {
+                grants.append(
+                    GCP.projectRoleGrant(
+                        role,
+                        member: serviceAccount.member,
+                        bindingName: serviceAccount.resource.chosenName,
+                        restrictedTo: "projects/\(target.gcpProjectID)/instances/\(target.name)",
+                        options: target.options,
+                        context: target.context
+                    )
+                )
+            }
+        }
         if iamAuthenticationEnabled {
-            grants.append(serviceAccount.projectRole(.cloudSQLInstanceUser, on: instance))
             grants.append(createIAMUser(for: serviceAccount))
         }
         return grants
