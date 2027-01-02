@@ -206,10 +206,10 @@ extension Builder {
         case "6.4":
             // The official Swift SDK for Wasm must match the toolchain exactly, and
             // is selected by its ID rather than its wasm32-unknown-wasip1 triple.
-            imageName = "swift:6.4.0"
-            flags = ["--swift-sdk", "swift-6.4.0-RELEASE_wasm"]
+            imageName = "swift:6.4.4"
+            flags = ["--swift-sdk", "swift-6.4.4-RELEASE_wasm"]
             pre =
-                "swift sdk install https://download.swift.org/swift-6.4.0-release/wasm-sdk/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE_wasm.artifactbundle.tar.gz --checksum f07b7be3c586d92d7a07051fc6d303b87ebea67eadc40640ba59d5a8b79aa86d"
+                "swift sdk install https://download.swift.org/swift-6.4.4-release/wasm-sdk/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE_wasm.artifactbundle.tar.gz --checksum 01e9c7af493f398d545050d5279901fff0fd9f3d0bd2fb345fd5ea862063a734"
             // Products land in the SDK's wasip1 directory; copy them to the
             // directory the rest of Swift Cloud reads.
             post = wasmCopyCommand(
