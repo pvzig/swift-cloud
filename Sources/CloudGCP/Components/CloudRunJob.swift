@@ -54,14 +54,18 @@ extension GCP {
                 (.seconds(1)...Duration.seconds(604_800)).contains(timeout),
                 "timeout must be between 1 second and 7 days"
             )
-            CloudRunService.validateResourceLimits(cpu: cpu, memory: memory, alwaysAllocated: true)
-            CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
-            let region = CloudRunService.resolvedRegion(location, vpc: vpc, options: options, context: context)
-
             self.serviceAccount = serviceAccount
-            self.environment = Environment(environment, shape: .nameValueList, context: context)
+            let workload = CloudRunWorkload(
+                name: "job", image: image, serviceAccount: serviceAccount, location: location,
+                cpu: cpu, memory: memory, environment: environment, secrets: secretEnvironment,
+                command: command, arguments: arguments, volumeMounts: volumeMounts, volumes: volumes,
+                vpc: vpc, vpcEgress: vpcEgress, options: options, context: context)
+            self.environment = workload.environment
+            var template = workload.template
+            template["maxRetries"] = AnyEncodable(maximumRetries)
+            template["timeout"] = AnyEncodable(timeout.protobufString)
 
-            self.location = region
+            self.location = workload.region
             jobName = tokenize(context.gcpStage, name, maxLength: 49)
             job = Resource(
                 name: name,
@@ -69,37 +73,12 @@ extension GCP {
                 properties: [
                     "project": GCP.projectID(options: options, context: context),
                     "name": jobName,
-                    "location": region.rawValue,
+                    "location": workload.region.rawValue,
                     "deletionProtection": deletionProtection,
                     "template": [
                         "taskCount": taskCount,
                         "parallelism": parallelism,
-                        "template": [
-                            "serviceAccount": AnyEncodable(serviceAccount?.email),
-                            "maxRetries": maximumRetries,
-                            "timeout": timeout.protobufString,
-                            "containers": [
-                                CloudRunService.containerProperties(
-                                    name: "job",
-                                    image: image,
-                                    cpu: cpu,
-                                    memory: memory,
-                                    environment: AnyEncodable(
-                                        CloudRunEnvironment(
-                                            environment: self.environment,
-                                            secrets: secretEnvironment,
-                                            context: context
-                                        )
-                                    ),
-                                    command: command,
-                                    arguments: arguments,
-                                    volumeMounts: volumeMounts,
-                                    context: context
-                                )
-                            ],
-                            "volumes": volumes.map(\.properties),
-                            "vpcAccess": CloudRunService.vpcAccessProperties(vpc, egress: vpcEgress),
-                        ],
+                        "template": template,
                     ],
                 ],
                 options: options,

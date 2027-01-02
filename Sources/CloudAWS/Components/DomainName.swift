@@ -20,18 +20,23 @@ extension AWS {
         ) {
             self.domainName = domainName
 
-            certificate = AWS.TLSCertificate(
+            let certificate = AWS.TLSCertificate(
                 hostname: domainName.hostname,
                 options: options,
                 context: context
             )
 
-            validationRecord = domainName.dns.createRecord(
-                type: .input(certificate.domainValidationOptions[0].resourceRecordType),
-                name: certificate.domainValidationOptions[0].resourceRecordName,
-                target: certificate.domainValidationOptions[0].resourceRecordValue,
-                ttl: .seconds(60)
-            )
+            self.certificate = certificate
+
+            // The DNS provider protocol resolves its context from the task.
+            validationRecord = Context.$current.withValue(context) {
+                domainName.dns.createRecord(
+                    type: .input(certificate.domainValidationOptions[0].resourceRecordType),
+                    name: certificate.domainValidationOptions[0].resourceRecordName,
+                    target: certificate.domainValidationOptions[0].resourceRecordValue,
+                    ttl: .seconds(60)
+                )
+            }
 
             validation = AWS.TLSCertificate.Validation(
                 certificate: certificate,

@@ -76,7 +76,8 @@ extension AWS {
         ) {
             self.concurrency = concurrency
 
-            let dockerFilePath = Docker.Dockerfile.filePath(name)
+            let dockerFilePath = context.builder.dockerfilePath(name)
+            let build = LinuxBuild(targetName: targetName, architecture: architecture, toolchain: .ubuntu)
 
             self.environment = Environment(environment, shape: .nameValueList, context: context)
             self.environment["PORT"] = "\(instancePort)"
@@ -90,6 +91,7 @@ extension AWS {
                 "\(name)-image",
                 imageRepository: .shared(options: options, context: context),
                 dockerFilePath: dockerFilePath,
+                dockerPlatform: build.architecture.dockerPlatform,
                 options: options, context: context
             )
 
@@ -195,25 +197,12 @@ extension AWS {
                 )
             }
 
-            domainName?.aliasTo(internalHostname)
+            _ = Context.$current.withValue(context) { domainName?.aliasTo(internalHostname) }
 
-            context.store.build {
-                let dockerFile: String
-                if let arguments = arguments {
-                    dockerFile = Docker.Dockerfile.ubuntu(
-                        targetName: targetName,
-                        port: instancePort,
-                        arguments: arguments
-                    )
-                } else {
-                    dockerFile = Docker.Dockerfile.ubuntu(
-                        targetName: targetName,
-                        port: instancePort
-                    )
-                }
-                try Docker.Dockerfile.write(dockerFile, to: dockerFilePath)
-                try await $0.builder.buildUbuntu(targetName: targetName)
-            }
+            build.prepareDockerfile(
+                build.ubuntuDockerfile(port: instancePort, arguments: arguments),
+                at: dockerFilePath, in: context.store)
+            build.schedule(in: context.store)
         }
     }
 }

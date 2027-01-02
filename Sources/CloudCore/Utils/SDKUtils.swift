@@ -10,11 +10,14 @@ enum SDKResources {
     enum GenerationError: Error, Equatable, CustomStringConvertible {
         case duplicateIdentifier(String)
         case emptyIdentifier(String)
+        case duplicateEnvironmentKey(String)
 
         var description: String {
             switch self {
             case .duplicateIdentifier(let identifier):
                 "Multiple resource links or properties generate the Swift identifier '\(identifier)'."
+            case .duplicateEnvironmentKey(let key):
+                "Multiple link properties generate the environment key '\(key)'."
             case .emptyIdentifier(let name):
                 "Resource link or property '\(name)' has no characters suitable for a Swift identifier."
             }
@@ -23,6 +26,7 @@ enum SDKResources {
 
     static func source(for links: [LinkProperties]) throws -> String {
         var declarations: [String: String] = [:]
+        var environmentKeys = Set<String>()
         for link in links {
             let typeName = try identifier(link.name.description, isType: true)
             guard declarations[typeName] == nil else {
@@ -34,8 +38,9 @@ enum SDKResources {
                 guard properties[name] == nil else {
                     throw GenerationError.duplicateIdentifier("\(typeName).\(name)")
                 }
+                let environmentKey = try link.environmentKey(key, registeringIn: &environmentKeys)
                 properties[name] =
-                    "        public static let `\(name)` = \"\(link.environmentKey(key))\".linkedResourceValue"
+                    "        public static let `\(name)` = \"\(environmentKey)\".linkedResourceValue"
             }
             declarations[typeName] = (["    public enum `\(typeName)` {"] + properties.values.sorted() + ["    }"])
                 .joined(separator: "\n")

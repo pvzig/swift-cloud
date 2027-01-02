@@ -32,9 +32,7 @@ struct CheckpointTests {
     // Each stage gets its own file. The tests use a unique project directory so
     // concurrent suites cannot touch an existing developer checkout's state.
     private func context() -> Context {
-        .init(
-            stage: "test", project: CoreRegressionTests.TestProject(), package: .init(name: "test-\(UUID())"),
-            store: .init(), builder: .init())
+        makeContext(stage: "test", packageName: "test-\(UUID())")
     }
 
     @Test func partiallyAppliedFailurePublishesAndRethrows() async throws {

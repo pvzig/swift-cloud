@@ -32,13 +32,11 @@ extension AWS {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            let cfProvider = AWS.Provider("cf", region: "us-east-1")
+            let cfProvider = AWS.Provider.cloudFront(for: options?.provider, in: context)
+            let cfOptions = (options ?? .init()).provider(cfProvider)
 
             secureDomainName = domainName.map {
-                AWS.SecureDomainName(
-                    domainName: $0,
-                    options: .provider(cfProvider)
-                )
+                AWS.SecureDomainName(domainName: $0, options: cfOptions, context: context)
             }
 
             let cachePolicy = Resource(
@@ -62,14 +60,30 @@ extension AWS {
                         "enableAcceptEncodingBrotli": true,
                     ],
                 ],
-                options: .provider(cfProvider),
+                options: cfOptions,
                 context: context
             )
 
-            let originRequestPolicy = Cloudfront.getOriginRequestPolicy(name: "Managed-AllViewerExceptHostHeader")
+            let originRequestPolicy = Cloudfront.getOriginRequestPolicy(
+                name: "Managed-AllViewerExceptHostHeader", provider: cfProvider, context: context)
 
             guard let defaultOrigin = origins.defaultOrigin() else {
                 fatalError("Missing a default origin. You must specify at least one origin with `path: *`.")
+            }
+
+            func cacheBehavior(_ origin: Origin, ordered: Bool) -> AnyEncodable {
+                var behavior: [String: AnyEncodable] = [
+                    "targetOriginId": AnyEncodable(origin.id),
+                    "viewerProtocolPolicy": "redirect-to-https",
+                    "allowedMethods": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
+                    "cachedMethods": ["GET", "HEAD", "OPTIONS"],
+                    "compress": true,
+                    "defaultTtl": 0,
+                    "cachePolicyId": AnyEncodable(cachePolicy.id),
+                    "originRequestPolicyId": AnyEncodable(originRequestPolicy.id),
+                ]
+                if ordered { behavior["pathPattern"] = AnyEncodable(origin.path) }
+                return AnyEncodable(behavior)
             }
 
             distribution = Resource(
@@ -105,53 +119,8 @@ extension AWS {
                             },
                         ]
                     },
-                    "defaultCacheBehavior": [
-                        "targetOriginId": defaultOrigin.id,
-                        "viewerProtocolPolicy": "redirect-to-https",
-                        "allowedMethods": [
-                            "GET",
-                            "HEAD",
-                            "OPTIONS",
-                            "PUT",
-                            "POST",
-                            "PATCH",
-                            "DELETE",
-                        ],
-                        "cachedMethods": [
-                            "GET",
-                            "HEAD",
-                            "OPTIONS",
-                        ],
-                        "compress": true,
-                        "defaultTtl": 0,
-                        "cachePolicyId": cachePolicy.id,
-                        "originRequestPolicyId": originRequestPolicy.id,
-                    ],
-                    "orderedCacheBehaviors": origins.withoutDefaultOrigin().map { origin in
-                        [
-                            "pathPattern": origin.path,
-                            "targetOriginId": origin.id,
-                            "viewerProtocolPolicy": "redirect-to-https",
-                            "allowedMethods": [
-                                "GET",
-                                "HEAD",
-                                "OPTIONS",
-                                "PUT",
-                                "POST",
-                                "PATCH",
-                                "DELETE",
-                            ],
-                            "cachedMethods": [
-                                "GET",
-                                "HEAD",
-                                "OPTIONS",
-                            ],
-                            "compress": true,
-                            "defaultTtl": 0,
-                            "cachePolicyId": cachePolicy.id,
-                            "originRequestPolicyId": originRequestPolicy.id,
-                        ]
-                    },
+                    "defaultCacheBehavior": cacheBehavior(defaultOrigin, ordered: false),
+                    "orderedCacheBehaviors": origins.withoutDefaultOrigin().map { cacheBehavior($0, ordered: true) },
                     "viewerCertificate": [
                         "cloudfrontDefaultCertificate": domainName == nil ? true : nil,
                         "acmCertificateArn": secureDomainName.map { $0.certificate.arn },
@@ -159,12 +128,12 @@ extension AWS {
                         "minimumProtocolVersion": "TLSv1.2_2021",
                     ],
                 ],
-                options: .provider(cfProvider),
+                options: cfOptions,
                 context: context,
                 dependsOn: secureDomainName.map { [$0.validation] }
             )
 
-            domainName?.aliasTo(self.hostname)
+            _ = Context.$current.withValue(context) { domainName?.aliasTo(self.hostname) }
         }
     }
 }

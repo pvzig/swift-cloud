@@ -38,19 +38,27 @@ struct PulumiTests {
         #expect(zone.created == nil && zone.modified == nil)
     }
 
-    @Test func setupPulumi() async throws {
-        let client = Pulumi.Client(context: "testing")
+    @Test(
+        "Install the published Pulumi CLI",
+        .enabled(if: ProcessInfo.processInfo.environment["SWIFT_CLOUD_TEST_PULUMI_INSTALL"] == "1")
+    )
+    func setupPulumi() async throws {
+        let client = Pulumi.Client(context: "test-install-\(UUID())")
         try await client.setup()
-        #expect(client.isSetup)
+        try Files.createDirectory(atPath: client.workingDirectory)
+        defer { try? Files.removeDirectory(atPath: client.workingDirectory) }
+        let version = try await client.invoke(command: "version")
+        #expect(version.trimmingCharacters(in: .whitespacesAndNewlines) == client.version)
     }
 
-    @Test("Pulumi preserves the caller PATH for provider credential helpers")
+    @Test("Pulumi preserves PATH for credential helpers and ignores ambient plugins")
     func environmentPath() {
         let client = Pulumi.Client(context: "testing")
         let path = "/opt/homebrew/share/google-cloud-sdk/bin:/usr/bin:/bin"
         let environment = client.environment(base: ["PATH": path])
 
         #expect(environment["PATH"] == path)
+        #expect(environment["PULUMI_IGNORE_AMBIENT_PLUGINS"] == "true")
         #expect(environment["PULUMI_SKIP_UPDATE_CHECK"] == "true")
     }
 }

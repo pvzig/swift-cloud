@@ -49,6 +49,12 @@ extension GCP {
             )
         }
 
+        private init(resource: Resource, projectID: String, region: Region) {
+            self.resource = resource
+            self.projectID = projectID
+            self.region = region
+        }
+
         public func resourceProperties(
             _ properties: AnyEncodable?,
             in _: Context
@@ -67,5 +73,11 @@ extension GCP {
                 properties["project"] = projectID
             }
         }
+    }
+}
+
+extension GCP.Provider: RegisteredProvider {
+    package var bindProvider: @Sendable (Resource) -> any ResourceProvider {
+        { [projectID, region] in GCP.Provider(resource: $0, projectID: projectID, region: region) }
     }
 }

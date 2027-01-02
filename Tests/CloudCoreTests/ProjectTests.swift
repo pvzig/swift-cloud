@@ -4,33 +4,16 @@ import Testing
 
 @Suite("Project Tests")
 struct ProjectTests {
-    struct TestProject: Project {
-        func build() async throws -> CloudCore.Outputs {
-            return [:]
-        }
-    }
-
-    @Test("Build context")
-    func buildContext() async throws {
-        let context = Context(
-            stage: "testing",
-            project: TestProject(),
-            package: .init(name: "test"),
-            store: .init(),
-            builder: .init()
-        )
-        #expect(context.stage == "testing")
+    @Test("The stage and fallback package name are normalized for deployment")
+    func buildContext() {
+        let context = makeContext(stage: "feature/InvoiceHistory", packageName: "Billing Service")
+        #expect(context.stage == "feature-invoice-history")
+        #expect(context.name == "billing-service")
     }
 
     @Test("Resource options and explicit dependencies are combined")
     func combinedDependencies() throws {
-        let context = Context(
-            stage: "testing",
-            project: TestProject(),
-            package: .init(name: "test"),
-            store: .init(),
-            builder: .init()
-        )
+        let context = makeContext()
         let optionDependency = Resource(
             name: "option-dependency",
             type: "test:Dependency",

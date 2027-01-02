@@ -70,7 +70,7 @@ struct GCPProviderTests {
             context: context
         )
 
-        let bucket = try resource(type: "gcp:storage:Bucket", in: context)
+        let bucket = try resource(type: "gcp:storage:Bucket", in: context, chosenName: "assets")
         let bucketProperties = try properties(of: bucket)
         #expect(bucketProperties["project"] as? String == "secondary-project")
         #expect(bucketProperties["location"] as? String == "europe-west1")
@@ -130,7 +130,9 @@ struct GCPProviderTests {
         let topic = GCP.Topic("dead-letters", context: context)
 
         for provider in [us, eu] {
-            _ = GCP.ProjectService(.pubSub, options: .provider(provider), context: context)
+            let api = GCP.ProjectService(.pubSub, options: .provider(provider), context: context)
+            #expect(api.resource.gcpProjectID == "data-project")
+            #expect(api.resource.options?.provider?.output.root == us.output.root)
             _ = GCP.Subscription(
                 "events-\(provider.resource.chosenName)",
                 topic: topic,
@@ -142,7 +144,7 @@ struct GCPProviderTests {
 
         #expect(context.store.resources.filter { $0.type == "gcp:projects:Service" }.count == 1)
         #expect(context.store.resources.filter { $0.type == "gcp:projects:ServiceIdentity" }.count == 1)
-        _ = try JSONEncoder().encode(context.store.resources.map { $0.pulumiProjectResources() })
+        _ = try JSONEncoder().encode(context.store.pulumiResources())
     }
 
     @Test("Project-scoped resources are distinct across explicit provider projects")

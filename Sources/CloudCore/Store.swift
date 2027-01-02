@@ -1,39 +1,109 @@
+import Foundation
 import Synchronization
 
 /// Synchronous graph registration shared by the tasks building one project.
 public final class Store: Sendable {
     public typealias Operation = @Sendable (Context) async throws -> Void
 
-    private struct PluginPin {
+    fileprivate struct PluginPin: Sendable {
         let primary: Pulumi.Plugin
         let alternate: Pulumi.Plugin
         var resources: Set<String> = []
     }
 
+    enum VariableError: Error, Equatable, CustomStringConvertible {
+        case conflictingDefinitions(name: String, first: String, second: String)
+
+        var description: String {
+            switch self {
+            case .conflictingDefinitions(let name, let first, let second):
+                return "Variables '\(first)' and '\(second)' have different definitions for '\(name)'. "
+                    + "Give them distinct names."
+            }
+        }
+    }
+
     private struct State: Sendable {
-        var resources: [String: Resource] = [:]
+        weak var context: Context?
+        var resources: [String: Resource.Declaration] = [:]
         var resourceOrder: [String] = []
         var sharedScopes: [String: String] = [:]
-        var options: [String: Resource.Options] = [:]
-        var variables: [any VariableProvider] = []
+        var options: [String: Resource.RegisteredOptions] = [:]
+        var variables: [String: [VariableDefinition]] = [:]
         var builds: [Operation] = []
         var buildKeys: Set<String> = []
         var preparations: [Operation] = []
-        var pluginPins: [String: PluginPin] = [:]
-        var versionedProviders: [String: Resource] = [:]
-        var environments: [Environment] = []
+        var versionedProviders: [String: Resource.Declaration] = [:]
         var projectSecrets: [String: String] = [:]
         var outputs: [String: Output<String>] = [:]
         var links: [String: LinkProperties] = [:]
+
+        // Called with the registry lock held. A project-scoped declaration
+        // may share the first provider across equivalent regional providers.
+        mutating func merge(
+            _ additions: Resource.RegisteredOptions?, dependencies: [Resource.Declaration]? = nil,
+            into resource: Resource.Declaration, includeProvider: Bool
+        ) {
+            let name = resource.internalName
+            let extra = (additions?.dependsOn ?? []) + (dependencies ?? [])
+            let provider = includeProvider ? additions?.provider : nil
+            guard !extra.isEmpty || additions?.protect != nil || provider != nil else { return }
+            var merged = options[name] ?? resource.options ?? .init()
+            if !extra.isEmpty {
+                merged.dependsOn = (merged.dependsOn ?? []) + extra
+            }
+            if let protect = additions?.protect {
+                merged.protect = merged.protect == true || protect
+            }
+            if let provider {
+                if let existing = merged.provider {
+                    precondition(
+                        existing.internalName == provider.internalName, "one logical resource cannot use two providers")
+                }
+                merged.provider = provider
+            }
+            options[name] = merged
+        }
     }
 
+    // Late encoders need logical names and plugin versions, without keeping
+    // the project, providers, or the graph that owns those encoders alive.
+    package final class References: Sendable {
+        fileprivate let names = Mutex(Set<String>())
+        fileprivate let pluginPins = Mutex([String: PluginPin]())
+
+        func declares(_ name: String) -> Bool {
+            names.withLock { $0.contains(name) }
+        }
+
+        func pluginVersion(for token: String, resourceName: String? = nil) -> String? {
+            pluginPins.withLock { pins in
+                guard !pins.isEmpty else { return nil }
+                let package =
+                    token.hasPrefix("pulumi:providers:")
+                    ? token.dropFirst("pulumi:providers:".count)
+                    : token.prefix { $0 != ":" }
+                guard let pin = pins[String(package)] else { return nil }
+                if let resourceName, pin.resources.contains(resourceName) { return pin.alternate.version }
+                return pin.primary.version
+            }
+        }
+    }
+
+    package let references = References()
     private let state = Mutex(State())
 
-    var resources: [Resource] { state.withLock { state in state.resourceOrder.compactMap { state.resources[$0] } } }
-    var variables: [any VariableProvider] { state.withLock { $0.variables } }
+    var resources: [Resource] {
+        state.withLock { state in
+            guard let context = state.context else { return [] }
+            return state.resourceOrder.compactMap { name in
+                state.resources[name].map { Resource($0, context: context) }
+            }
+        }
+    }
+    var variables: [String: [VariableDefinition]] { state.withLock { $0.variables } }
     var builds: [Operation] { state.withLock { $0.builds } }
     var preparations: [Operation] { state.withLock { $0.preparations } }
-    var environments: [Environment] { state.withLock { $0.environments } }
     var outputs: [String: Output<String>] { state.withLock { $0.outputs } }
     var links: [String: LinkProperties] { state.withLock { $0.links } }
 
@@ -43,7 +113,7 @@ public final class Store: Sendable {
     /// Install both, even when the project uses only explicit provider resources.
     func pluginsToInstall(for providers: [Provider]) -> [Pulumi.Plugin] {
         let configured = providers.flatMap { [$0.plugin] + $0.dependencies }
-        let pins = state.withLock { $0.pluginPins.values.sorted { $0.primary.name < $1.primary.name } }
+        let pins = references.pluginPins.withLock { $0.values.sorted { $0.primary.name < $1.primary.name } }
         var seen = Set<Pulumi.Plugin>()
         return (configured + pins.flatMap { [$0.primary, $0.alternate] }).filter { seen.insert($0).inserted }
     }
@@ -66,12 +136,16 @@ public final class Store: Sendable {
     /// merged options from this store.
     func pulumiResources() -> Pulumi.Project.Resources {
         let resources = state.withLock { $0.resources }
-        return resources.mapValues(\.pulumiDefinition)
+        return resources.mapValues { $0.render(in: self) }
     }
 
     /// Looks up a declaration by its original name, including custom name limits.
     public func resource(type: String, chosenName: String) -> Resource? {
-        state.withLock { $0.resources.values.first { $0.type == type && $0.chosenName == chosenName } }
+        state.withLock { state in
+            guard let context = state.context else { return nil }
+            let declaration = state.resources.values.first { $0.type == type && $0.chosenName == chosenName }
+            return declaration.map { Resource($0, context: context) }
+        }
     }
 
     public func track(_ resource: Resource) {
@@ -83,6 +157,8 @@ public final class Store: Sendable {
     func register(_ resource: Resource, sharedScope: String?) -> Resource {
         let name = resource.internalName
         return state.withLock { state in
+            let declaration = resource.declaration
+            state.context = resource.context
             if let existing = state.resources[name] {
                 guard let sharedScope, state.sharedScopes[name] == sharedScope,
                     existing.chosenName == resource.chosenName, existing.type == resource.type,
@@ -93,21 +169,13 @@ public final class Store: Sendable {
                     )
                 }
 
-                var merged = state.options[name] ?? existing.options ?? .init()
-                let dependencies = (resource.options?.dependsOn ?? []) + (resource.dependsOn ?? [])
-                if !dependencies.isEmpty {
-                    merged.dependsOn = (merged.dependsOn ?? []) + dependencies
-                }
-                if let protect = resource.options?.protect {
-                    merged.protect = merged.protect == true || protect
-                }
-                if !dependencies.isEmpty || resource.options?.protect != nil {
-                    state.options[name] = merged
-                }
-                return existing
+                state.merge(
+                    declaration.options, dependencies: declaration.dependsOn, into: existing, includeProvider: false)
+                return Resource(existing, context: resource.context)
             }
             state.resourceOrder.append(name)
-            state.resources[name] = resource
+            state.resources[name] = declaration
+            _ = references.names.withLock { $0.insert(name) }
             state.sharedScopes[name] = sharedScope
             return resource
         }
@@ -120,25 +188,15 @@ public final class Store: Sendable {
 
     public func mergeOptions(_ options: Resource.Options?, into resource: Resource) {
         guard let options else { return }
+        let additions = Resource.RegisteredOptions(options)
         state.withLock { state in
-            let name = resource.internalName
-            precondition(state.resources[name] != nil && resource.context.store === self, "untracked resource")
-            var merged = state.options[name] ?? resource.options ?? .init()
-            merged.dependsOn = (merged.dependsOn ?? []) + (options.dependsOn ?? [])
-            if let protect = options.protect { merged.protect = merged.protect == true || protect }
-            if let provider = options.provider {
-                if let existingProvider = merged.provider {
-                    precondition(
-                        existingProvider.output.description == provider.output.description,
-                        "one logical resource cannot use two providers")
-                }
-                merged.provider = provider
-            }
-            state.options[name] = merged
+            precondition(
+                state.resources[resource.internalName] != nil && resource.context.store === self, "untracked resource")
+            state.merge(additions, into: resource.declaration, includeProvider: true)
         }
     }
 
-    func renderOptions(for resource: Resource) -> Resource.Options? {
+    func renderOptions(for resource: Resource.Declaration) -> Resource.RegisteredOptions? {
         state.withLock { state in
             var options = state.options[resource.internalName] ?? resource.options
             if let provider = state.versionedProviders[resource.internalName] {
@@ -149,7 +207,38 @@ public final class Store: Sendable {
     }
 
     public func track(_ variable: any VariableProvider) {
-        state.withLock { $0.variables.append(variable) }
+        let chosenName = variable.registeredName
+        for (name, value) in variable.pulumiProjectVariables() {
+            track(VariableDefinition(name: chosenName, value: value), for: name)
+        }
+    }
+
+    func track(_ definition: VariableDefinition, for name: String) {
+        state.withLock { state in
+            if state.variables[name]?.first === definition { return }
+            _ = references.names.withLock { $0.insert(name) }
+            state.variables[name, default: []].append(definition)
+        }
+    }
+
+    /// Compare final encoded values outside the lock. Invokes resolve their
+    /// package versions here, after all plugin pins have been registered.
+    func pulumiVariables() throws -> Pulumi.Project.Variables {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var result: Pulumi.Project.Variables = [:]
+        for (name, definitions) in variables {
+            guard let first = definitions.first else { continue }
+            if definitions.count > 1 {
+                let expected = try encoder.encode(first.value)
+                for other in definitions.dropFirst() where try encoder.encode(other.value) != expected {
+                    throw VariableError.conflictingDefinitions(
+                        name: name, first: first.chosenName, second: other.chosenName)
+                }
+            }
+            result[name] = first.value
+        }
+        return result
     }
 
     public func track(_ link: any LinkMetadataProvider) {
@@ -158,9 +247,8 @@ public final class Store: Sendable {
         state.withLock { $0.links[key] = properties }
     }
 
-    public func track(_ environment: Environment) {
-        state.withLock { $0.environments.append(environment) }
-    }
+    @available(*, deprecated, message: "Environments are encoded directly by their resources.")
+    public func track(_ environment: Environment) {}
 
     public func setOutput(_ output: String, value: Output<String>) {
         state.withLock { $0.outputs[output] = value }
@@ -196,31 +284,18 @@ public final class Store: Sendable {
                 dependsOn: [original]
             )
         }
-        state.withLock { state in
+        references.pluginPins.withLock { pins in
             let key = plugin.name
-            if let pin = state.pluginPins[key] {
+            if let pin = pins[key] {
                 precondition(pin.alternate == plugin && pin.primary == primary)
             } else {
-                state.pluginPins[key] = PluginPin(primary: primary, alternate: plugin)
+                pins[key] = PluginPin(primary: primary, alternate: plugin)
             }
-            state.pluginPins[key]?.resources.insert(resource.internalName)
-            if let provider {
-                state.pluginPins[key]?.resources.insert(provider.internalName)
-                state.versionedProviders[resource.internalName] = provider
-            }
+            pins[key]?.resources.insert(resource.internalName)
+            if let provider { pins[key]?.resources.insert(provider.internalName) }
         }
-    }
-
-    func pluginVersion(for token: String, resourceName: String? = nil) -> String? {
-        state.withLock { state in
-            guard !state.pluginPins.isEmpty else { return nil }
-            let package =
-                token.hasPrefix("pulumi:providers:")
-                ? token.dropFirst("pulumi:providers:".count)
-                : token.prefix { $0 != ":" }
-            guard let pin = state.pluginPins[String(package)] else { return nil }
-            if let resourceName, pin.resources.contains(resourceName) { return pin.alternate.version }
-            return pin.primary.version
+        if let provider {
+            state.withLock { $0.versionedProviders[resource.internalName] = provider.declaration }
         }
     }
 }

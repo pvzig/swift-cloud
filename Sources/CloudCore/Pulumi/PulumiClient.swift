@@ -1,4 +1,3 @@
-import AsyncHTTPClient
 import Foundation
 
 // https://www.pulumi.com/docs/iac/download-install/versions/
@@ -21,7 +20,7 @@ extension Pulumi {
         private let internalContext = InternalContext()
 
         public var isSetup: Bool {
-            Files.fileExists(atPath: executablePath)
+            installer.isInstalled
         }
 
         public init(
@@ -32,6 +31,7 @@ extension Pulumi {
         ) {
             self.context = context
             self.stage = stage
+            precondition(!version.isEmpty && !version.contains("/"), "A CLI version must be a single path component.")
             self.version = version
             self.passphrase = passphrase
         }
@@ -68,13 +68,20 @@ extension Pulumi.Client {
         "\(Context.cloudBinDirectory)/pulumi-\(version)"
     }
 
+    private var installer: CLIInstaller {
+        CLIInstaller(
+            directory: URL(filePath: pulumiPath), executable: "pulumi",
+            downloadFailed: SetupError.downloadFailed, extractionFailed: SetupError.extractionFailed)
+    }
+
     private var executablePath: String {
-        "\(pulumiPath)/pulumi"
+        installer.directory.appending(path: installer.executable).path
     }
 }
 
 extension Pulumi.Client {
     public func setup() async throws {
+        guard !isSetup else { return }
         await internalContext.setDidNeedSetup()
 
         let spinner = UI.spinner(label: "Installing Swift Cloud")
@@ -84,43 +91,7 @@ extension Pulumi.Client {
         let platform = Platform.current.pulumiPlatform
         let url = "https://get.pulumi.com/releases/sdk/pulumi-\(version)-\(platform)-\(arch).tar.gz"
 
-        // Create cli directory if it doesn't exist
-        try Files.createDirectory(atPath: pulumiPath)
-
-        // Download Pulumi CLI
-        let downloadPath = "\(Context.cloudAssetsDirectory)/pulumi-\(version)-\(platform).tar.gz"
-
-        let httpClient = HTTPClient.shared
-
-        let request = HTTPClientRequest(url: url)
-        let response = try await httpClient.execute(request, timeout: .seconds(120))
-
-        guard response.status == .ok else {
-            throw SetupError.downloadFailed
-        }
-
-        guard let contentLength = response.headers["content-length"].first.flatMap(Int.init) else {
-            throw SetupError.downloadFailed
-        }
-
-        let body = try await response.body.collect(upTo: contentLength)
-        let data = Data(body.readableBytesView)
-
-        try Files.createFile(atPath: downloadPath, contents: data)
-
-        // Extract the archive
-        try await shellOut(
-            to: .path("/usr/bin/tar"),
-            arguments: ["-xzf", downloadPath, "-C", pulumiPath, "--strip-components=1"]
-        )
-
-        // Clean up the downloaded archive
-        try Files.removeFile(atPath: downloadPath)
-
-        // Verify that the Pulumi CLI was successfully installed
-        guard Files.fileExists(atPath: executablePath) else {
-            throw SetupError.extractionFailed
-        }
+        try await installer.install(from: url)
     }
 }
 

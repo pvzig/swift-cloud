@@ -39,7 +39,11 @@ extension Docker.Dockerfile {
     }
 
     public static func filePath(_ name: String) -> String {
-        "\(Context.cloudAssetsDirectory)/Dockerfile.\(tokenize(name))"
+        filePath(name, directory: Context.cloudAssetsDirectory)
+    }
+
+    static func filePath(_ name: String, directory: String) -> String {
+        "\(directory)/Dockerfile.\(tokenize(name))"
     }
 }
 

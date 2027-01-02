@@ -12,16 +12,6 @@ public final class Environment: Encodable, Sendable {
         case keyValueList
     }
 
-    private struct NameValuePair: Codable {
-        let name: String
-        let value: String
-    }
-
-    private struct KeyValuePair: Codable {
-        let key: String
-        let value: String
-    }
-
     private let shape: EncodingShape
 
     private let store = Mutex([String: any Input<String>]())
@@ -41,7 +31,6 @@ public final class Environment: Encodable, Sendable {
         context: Context = .current
     ) {
         self.shape = shape
-        context.store.track(self)
         if let initial {
             self.merge(initial)
         }
@@ -52,12 +41,10 @@ public final class Environment: Encodable, Sendable {
         let values = self.values
         switch shape {
         case .keyValue:
-            try container.encode(values.reduce(into: [:]) { $0[$1.key] = "\($1.value)" })
-        case .keyValueList:
-            let pairs = values.map { KeyValuePair(key: $0.key, value: "\($0.value)") }
-            try container.encode(pairs)
-        case .nameValueList:
-            let pairs = values.map { NameValuePair(name: $0.key, value: "\($0.value)") }
+            try container.encode(values.mapValues(\.description))
+        case .keyValueList, .nameValueList:
+            let label = shape == .keyValueList ? "key" : "name"
+            let pairs = values.sorted { $0.key < $1.key }.map { [label: $0.key, "value": $0.value.description] }
             try container.encode(pairs)
         }
     }

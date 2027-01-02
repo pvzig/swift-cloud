@@ -116,13 +116,17 @@ extension GCP {
     }
 
     static func literal(_ value: any Input<String>, context: Context) -> any Input<String> {
+        literal(value, references: context.store.references)
+    }
+
+    static func literal(_ value: any Input<String>, references: Store.References) -> any Input<String> {
         if let string = value as? String {
-            return literal(string, context: context)
+            return Pulumi.escapeLiteral(string, in: references)
         }
         // An interpolated output is text with embedded references; a direct
         // output reference has a root and is left as is.
         if let output = value as? Output<String>, output.root.isEmpty {
-            return Output<String>(prefix: literal(output.prefix, context: context), root: "", path: [])
+            return Output<String>(prefix: Pulumi.escapeLiteral(output.prefix, in: references), root: "", path: [])
         }
         return value
     }

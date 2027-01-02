@@ -31,13 +31,14 @@ extension GCP {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            CloudRunService.validateResourceLimits(cpu: cpu, memory: memory, alwaysAllocated: true)
             scaling.validate()
-            CloudRunService.validateEnvironment(environment, secrets: secretEnvironment)
-            let region = CloudRunService.resolvedRegion(location, vpc: vpc, options: options, context: context)
-
             self.serviceAccount = serviceAccount
-            self.environment = Environment(environment, shape: .nameValueList, context: context)
+            let workload = CloudRunWorkload(
+                name: "worker", image: image, serviceAccount: serviceAccount, location: location,
+                cpu: cpu, memory: memory, environment: environment, secrets: secretEnvironment,
+                command: command, arguments: arguments, volumeMounts: volumeMounts, volumes: volumes,
+                vpc: vpc, vpcEgress: vpcEgress, options: options, context: context)
+            self.environment = workload.environment
 
             workerPool = Resource(
                 name: name,
@@ -45,34 +46,11 @@ extension GCP {
                 properties: [
                     "project": GCP.projectID(options: options, context: context),
                     "name": tokenize(context.gcpStage, name, maxLength: 49),
-                    "location": region.rawValue,
+                    "location": workload.region.rawValue,
                     "deletionProtection": deletionProtection,
                     "launchStage": scaling.launchStage,
                     "scaling": scaling.properties,
-                    "template": [
-                        "serviceAccount": AnyEncodable(serviceAccount?.email),
-                        "containers": [
-                            CloudRunService.containerProperties(
-                                name: "worker",
-                                image: image,
-                                cpu: cpu,
-                                memory: memory,
-                                environment: AnyEncodable(
-                                    CloudRunEnvironment(
-                                        environment: self.environment,
-                                        secrets: secretEnvironment,
-                                        context: context
-                                    )
-                                ),
-                                command: command,
-                                arguments: arguments,
-                                volumeMounts: volumeMounts,
-                                context: context
-                            )
-                        ],
-                        "volumes": volumes.map(\.properties),
-                        "vpcAccess": CloudRunService.vpcAccessProperties(vpc, egress: vpcEgress),
-                    ],
+                    "template": workload.template,
                 ],
                 options: options,
                 context: context

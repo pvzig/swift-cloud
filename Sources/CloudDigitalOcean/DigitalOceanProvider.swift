@@ -22,6 +22,12 @@ extension DigitalOcean {
 
         let tokenReference: String?
 
+        private init(resource: Resource, token: String?, tokenReference: String?) {
+            self.resource = resource
+            self.token = token
+            self.tokenReference = tokenReference
+        }
+
         public init(
             _ name: String,
             token: String? = nil,
@@ -39,6 +45,14 @@ extension DigitalOcean {
                 options: nil,
                 context: context
             )
+        }
+    }
+}
+
+extension DigitalOcean.Provider: RegisteredProvider {
+    package var bindProvider: @Sendable (Resource) -> any ResourceProvider {
+        { [token, tokenReference] in
+            DigitalOcean.Provider(resource: $0, token: token, tokenReference: tokenReference)
         }
     }
 }

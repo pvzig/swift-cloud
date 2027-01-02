@@ -121,7 +121,7 @@ struct GatewayAndEventingTests {
             context: context
         ).allowEnqueuing(from: producerIdentity)
 
-        let trigger = try properties(type: "gcp:eventarc:Trigger", in: context)
+        let trigger = try properties(of: toService.trigger)
         #expect(trigger["eventDataContentType"] as? String == nil)
         #expect(toService.trigger.dependsOn?.contains { $0.resource.type == "gcp:cloudrunv2:ServiceIamMember" } == true)
         #expect(toWorkflow.trigger.dependsOn?.contains { $0.resource.chosenName.contains("workflows-invoker") } == true)
@@ -246,10 +246,7 @@ struct GatewayAndEventingTests {
         let prefixes = try context.store.resources
             .filter { $0.type == "gcp:apigateway:ApiConfig" }
             .map { resource -> String in
-                let encoded = try JSONEncoder().encode(try #require(resource.properties))
-                let object = try #require(
-                    JSONSerialization.jsonObject(with: encoded) as? [String: Any]
-                )
+                let object = try properties(of: resource)
                 #expect(object["apiConfigId"] == nil)
                 return try #require(object["apiConfigIdPrefix"] as? String)
             }
@@ -294,7 +291,7 @@ struct GatewayAndEventingTests {
             )
             _ = GCP.APIGateway(
                 "public-api",
-                document: .openAPI(contents: "x-google-backend:\n  address: \(backend.url)"),
+                document: .openAPI(contents: "openapi: 3.0.0\nx-google-backend:\n  address: \(backend.url)"),
                 serviceAccount: serviceAccount,
                 backends: [backend],
                 context: context
@@ -311,7 +308,10 @@ struct GatewayAndEventingTests {
             let documents = try #require(configuration["openapiDocuments"] as? [[String: Any]])
             let document = try #require(documents.first?["document"] as? [String: Any])
             let contents = try #require(document["contents"] as? [String: Any])
-            #expect(contents["fn::toBase64"] as? String == "x-google-backend:\n  address: ${testing-backend.uri}")
+            #expect(
+                contents["fn::toBase64"] as? String
+                    == "openapi: 3.0.0\nx-google-backend:\n  address: ${testing-backend.uri}"
+            )
             #expect(configuration["apiConfigId"] == nil)
             #expect(configuration["apiConfigIdPrefix"] as? String == "testing-public-api-config-")
         }
@@ -327,13 +327,15 @@ struct GatewayAndEventingTests {
             context: context
         )
         for name in ["object-created", "object-deleted"] {
-            _ = GCP.EventarcTrigger(
+            let storage = GCP.EventarcTrigger(
                 name,
                 eventType: "google.cloud.storage.object.v1.finalized",
                 target: .cloudRun(service, path: "/events"),
                 serviceAccount: eventIdentity,
                 context: context
             )
+            let trigger = try properties(of: storage.trigger)
+            #expect(trigger["eventDataContentType"] as? String == "application/json")
         }
 
         // Project IAM is one policy document, so the role needs a single owner.
@@ -342,8 +344,6 @@ struct GatewayAndEventingTests {
                 && $0.chosenName.contains("roles-eventarc-event-receiver")
         }
         #expect(grants.count == 1)
-        let storageTrigger = try properties(type: "gcp:eventarc:Trigger", in: context)
-        #expect(storageTrigger["eventDataContentType"] as? String == "application/json")
         let storagePublishers = context.store.resources.filter {
             $0.type == "gcp:projects:IAMMember"
                 && $0.chosenName == "storage-service-agent-roles-pubsub-publisher-project-role"
@@ -358,30 +358,5 @@ struct GatewayAndEventingTests {
         let lookup = try #require(definitions["testing-example-project-storage-service-agent"] as? [String: Any])
         let invoke = try #require(lookup["fn::invoke"] as? [String: Any])
         #expect(invoke["function"] as? String == "gcp:storage:getProjectServiceAccount")
-    }
-
-    @Test("OpenAPI backend outputs remain visible to Pulumi before base64 encoding")
-    func openAPIOutputInterpolation() throws {
-        let context = makeContext()
-        let gatewayIdentity = GCP.ServiceAccount("gateway-identity", context: context)
-        let service = GCP.CloudRunService(
-            "backend",
-            image: "us-docker.pkg.dev/example/backend:latest",
-            context: context
-        )
-        let document = "openapi: 3.0.0\nx-google-backend:\n  address: \(service.url)"
-        _ = GCP.APIGateway(
-            "public-api",
-            document: .openAPI(contents: document),
-            serviceAccount: gatewayIdentity,
-            backends: [service],
-            context: context
-        )
-
-        let configuration = try properties(type: "gcp:apigateway:ApiConfig", in: context)
-        let documents = try #require(configuration["openapiDocuments"] as? [[String: Any]])
-        let openAPI = try #require(documents.first?["document"] as? [String: Any])
-        let contents = try #require(openAPI["contents"] as? [String: Any])
-        #expect((contents["fn::toBase64"] as? String)?.contains("${testing-backend.uri}") == true)
     }
 }

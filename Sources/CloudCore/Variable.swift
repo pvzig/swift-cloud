@@ -8,6 +8,22 @@ public protocol VariableProvider: Sendable {
     func pulumiProjectVariables() -> Pulumi.Project.Variables
 }
 
+extension VariableProvider {
+    var registeredName: String { variable.chosenName }
+}
+
+/// A reusable definition has no stage or context. Each store registers the
+/// same instance once, even if several components use its output.
+package final class VariableDefinition: Sendable {
+    let chosenName: String
+    let value: AnyEncodable
+
+    package init(name: String, value: AnyEncodable) {
+        chosenName = name
+        self.value = value
+    }
+}
+
 public struct Variable<Outputs>: Sendable {
     public let chosenName: String
 
@@ -20,10 +36,14 @@ public struct Variable<Outputs>: Sendable {
     }
 
     public init(name: String, definition: AnyEncodable, context: Context = .current) {
-        self.chosenName = name
-        self.definition = definition
+        self.init(VariableDefinition(name: name, value: definition), context: context)
+    }
+
+    package init(_ declaration: VariableDefinition, context: Context) {
+        chosenName = declaration.chosenName
+        definition = declaration.value
         self.context = context
-        context.store.track(self)
+        context.store.track(declaration, for: internalName)
     }
 }
 
@@ -46,12 +66,15 @@ extension Variable {
         name: String,
         function: String,
         arguments: [String: Any] = [:],
+        provider: (any ResourceProvider)? = nil,
         context: Context = .current
     ) -> Variable<Outputs> {
         .init(
             name: name,
             definition: [
-                "fn::invoke": Invocation(function: function, arguments: AnyEncodable(arguments), store: context.store)
+                "fn::invoke": Invocation(
+                    function: function, arguments: AnyEncodable(arguments),
+                    provider: provider?.output, references: context.store.references)
             ],
             context: context
         )
@@ -62,13 +85,15 @@ extension Variable {
 private struct Invocation: Encodable {
     let function: String
     let arguments: AnyEncodable
-    let store: Store
+    let provider: Output<Any>?
+    let references: Store.References
 
     func encode(to encoder: Encoder) throws {
         var fields = ["function": AnyEncodable(function), "arguments": arguments]
-        if let version = store.pluginVersion(for: function) {
-            fields["options"] = ["version": version]
-        }
+        var options: [String: String] = [:]
+        options["provider"] = provider?.description
+        options["version"] = references.pluginVersion(for: function)
+        if !options.isEmpty { fields["options"] = AnyEncodable(options) }
         try fields.encode(to: encoder)
     }
 }

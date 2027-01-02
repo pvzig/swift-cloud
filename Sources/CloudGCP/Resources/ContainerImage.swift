@@ -35,32 +35,17 @@ extension GCP {
         ) {
             precondition((1...65_535).contains(instancePort), "instancePort must be a valid TCP port")
 
-            let architecture = Architecture.x86
-            let swiftBuildDirectory =
-                switch build {
-                case .docker: architecture.swiftBuildLinuxDirectory
-                case .staticLinuxSDK: architecture.swiftBuildStaticLinuxDirectory
-                }
-            let dockerfile = Docker.Dockerfile.ubuntu(
-                targetName: targetName,
-                architecture: architecture,
-                port: instancePort,
-                arguments: arguments.isEmpty
-                    ? ["--hostname", "0.0.0.0", "--port", "\(instancePort)"]
-                    : arguments,
-                swiftBuildDirectory: swiftBuildDirectory
-            )
+            let plan = LinuxBuild(
+                targetName: targetName, architecture: .x86,
+                toolchain: build == .docker ? .ubuntu : .staticLinuxSDK)
+            let dockerfile = plan.ubuntuDockerfile(port: instancePort, arguments: arguments.isEmpty ? nil : arguments)
             // A Dockerfile on disk gets its own ignore file, which BuildKit and
             // docker-build's context hash prefer over the project's root
             // `.dockerignore`. Sending only the build products keeps the binary in
             // the context even when the project ignores `.build`, and keeps
             // unrelated files such as the Pulumi state in `.cloud` from changing
             // the context hash and forcing a rebuild on every deploy.
-            let dockerfilePath = Docker.Dockerfile.filePath("gcp-\(name)")
-            let dockerIgnore = Docker.Dockerfile.ignoreAllExceptBuildProducts(
-                targetName: targetName,
-                swiftBuildDirectory: swiftBuildDirectory
-            )
+            let dockerfilePath = context.builder.dockerfilePath("gcp-\(name)")
             let imageName = tokenize(context.gcpStage, name, maxLength: 63)
             let imageTag = "\(repository.registryURI)/\(imageName):\(context.gcpStage)"
 
@@ -75,7 +60,7 @@ extension GCP {
                     "push": true,
                     "dockerfile": ["location": dockerfilePath],
                     "context": ["location": Context.projectDirectory],
-                    "platforms": ["linux/amd64"],
+                    "platforms": ["linux/\(plan.architecture.dockerPlatform)"],
                     "tags": [imageTag],
                 ],
                 options: options,
@@ -86,26 +71,10 @@ extension GCP {
             // docker-build validates the Dockerfile during preview too, so it is
             // written for every command rather than only before a deployment.
             self.dockerfile = dockerfile
-            self.dockerIgnore = dockerIgnore
+            self.dockerIgnore = plan.dockerIgnore
             self.dockerfilePath = dockerfilePath
-            context.store.prepare { _ in
-                try Docker.Dockerfile.write(dockerfile, to: dockerfilePath, ignore: dockerIgnore)
-            }
-            // Several images of one target share one compiled binary.
-            context.store.build(key: "gcp-\(build)-\(targetName)") { context in
-                switch build {
-                case .docker:
-                    try await context.builder.buildUbuntu(
-                        targetName: targetName,
-                        architecture: architecture
-                    )
-                case .staticLinuxSDK:
-                    try await context.builder.buildStaticLinux(
-                        targetName: targetName,
-                        architecture: architecture
-                    )
-                }
-            }
+            plan.prepareDockerfile(dockerfile, at: dockerfilePath, in: context.store)
+            plan.schedule(in: context.store)
         }
     }
 }

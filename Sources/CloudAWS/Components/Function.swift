@@ -45,8 +45,12 @@ extension AWS {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            let dockerFilePath = Docker.Dockerfile.filePath(name)
-            let architecture = Architecture.current
+            let dockerFilePath = context.builder.dockerfilePath(name)
+            let plan = LinuxBuild(
+                targetName: targetName, architecture: .current,
+                toolchain: build == .docker ? .amazonLinux : .staticLinuxSDK,
+                runtime: runtime.runtimeIdentifier, runsOnAmazonLinux2: runtime.isAmazonLinux2, options: buildOptions)
+            let archiveDirectory = "\(Context.buildDirectory)/lambda/\(plan.key)"
 
             if case .enabled = url, AWS.Function.unsupportedFunctionURLRegions.contains(context.region) {
                 fatalError(
@@ -69,6 +73,7 @@ extension AWS {
                         "\(name)-image",
                         imageRepository: .shared(options: options, context: context),
                         dockerFilePath: dockerFilePath,
+                        dockerPlatform: plan.architecture.dockerPlatform,
                         options: options, context: context
                     )
                 }
@@ -101,10 +106,10 @@ extension AWS {
                     "runtime": packageType == .zip ? runtime.runtimeIdentifier : nil,
                     "handler": packageType == .zip ? "bootstrap" : nil,
                     "code": packageType == .zip
-                        ? ["fn::fileArchive": "\(Context.buildDirectory)/lambda/\(targetName)/package.zip"]
+                        ? ["fn::fileArchive": "\(archiveDirectory)/package.zip"]
                         : nil,
                     "imageUri": dockerImage.map { "\($0.uri)" },
-                    "architectures": [architecture.lambdaArchitecture],
+                    "architectures": [plan.architecture.lambdaArchitecture],
                     "memorySize": memory,
                     "timeout": timeout.components.seconds,
                     "environment": [
@@ -165,39 +170,20 @@ extension AWS {
                 )
             }
 
-            context.store.build { ctx in
-                let swiftBuildDirectory: String
-                switch build {
-                case .docker:
-                    swiftBuildDirectory = architecture.swiftBuildLinuxDirectory
-                    try await ctx.builder.buildAmazonLinux(
-                        targetName: targetName,
-                        architecture: architecture,
-                        buildOptions: buildOptions,
-                        runsOnAmazonLinux2: runtime.isAmazonLinux2
-                    )
-                case .staticLinuxSDK:
-                    swiftBuildDirectory = architecture.swiftBuildStaticLinuxDirectory
-                    try await ctx.builder.buildStaticLinux(
-                        targetName: targetName, architecture: architecture, buildOptions: buildOptions)
+            plan.schedule(in: context.store)
+            switch packageType {
+            case .zip:
+                context.store.build(key: "lambda-zip-\(plan.key)") { _ in
+                    try await Builder.packageLambda(
+                        targetName: targetName, projectDirectory: Context.projectDirectory,
+                        releaseDirectory: "\(Context.buildDirectory)/\(plan.swiftBuildDirectory)/release",
+                        archiveDirectory: archiveDirectory)
                 }
-
-                switch packageType {
-                case .zip:
-                    try await ctx.builder.packageForAwsLambda(
-                        targetName: targetName,
-                        architecture: architecture,
-                        swiftBuildDirectory: swiftBuildDirectory
-                    )
-                case .image:
-                    let dockerFile = Docker.Dockerfile.awsLambda(
-                        targetName: targetName,
-                        architecture: architecture,
-                        runtimeBaseImage: runtime.dockerBaseImage,
-                        swiftBuildDirectory: swiftBuildDirectory
-                    )
-                    try Docker.Dockerfile.write(dockerFile, to: dockerFilePath)
-                }
+            case .image:
+                let dockerfile = Docker.Dockerfile.awsLambda(
+                    targetName: targetName, architecture: plan.architecture,
+                    runtimeBaseImage: runtime.dockerBaseImage, swiftBuildDirectory: plan.swiftBuildDirectory)
+                plan.prepareDockerfile(dockerfile, at: dockerFilePath, in: context.store)
             }
         }
     }

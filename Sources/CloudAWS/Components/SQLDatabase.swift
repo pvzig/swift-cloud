@@ -51,13 +51,19 @@ extension AWS {
         ) {
             self.engine = engine
 
-            self.databaseName = databaseName ?? context.stage
+            let databaseName = databaseName ?? engine.defaultDatabaseName(stage: context.stage)
+            precondition(
+                engine.hasValidDatabaseNameFormat(databaseName), "Invalid initial database name for \(engine.name)")
+            self.databaseName = databaseName
 
             self.masterUsername = masterUsername
 
-            let clusterIdentifier = tokenize(context.stage, name)
-
-            let subnetGroupName = tokenize(context.stage, name, "default")
+            let identifier = tokenize(context.stage, name)
+            // Aurora identifiers must begin with a letter and fit in 63 characters.
+            let clusterIdentifier =
+                identifier.first?.isLetter == true && identifier.count <= 63
+                ? identifier : tokenize("db", identifier, maxLength: 63).replacing("--", with: "-")
+            let subnetGroupName = tokenize(clusterIdentifier, "default")
 
             let publiclyAccessible =
                 switch vpc {
@@ -106,7 +112,7 @@ extension AWS {
                 context: context
             )
 
-            cluster = Resource(
+            let cluster = Resource(
                 name: name,
                 type: "aws:rds:Cluster",
                 properties: [
@@ -124,7 +130,8 @@ extension AWS {
                     "storageEncrypted": true,
                     "skipFinalSnapshot": false,
                     "enableHttpEndpoint": true,
-                    "finalSnapshotIdentifier": tokenize(context.stage, name, "final"),
+                    "finalSnapshotIdentifier": tokenize(clusterIdentifier, "final", maxLength: 63).replacing(
+                        "--", with: "-"),
                     "performanceInsightsEnabled": performanceInsightsEnabled,
                     "storageType": "aurora-iopt1",
                     "serverlessv2ScalingConfiguration": [
@@ -140,9 +147,10 @@ extension AWS {
                 context: context
             )
 
-            instances = [
+            self.cluster = cluster
+            instances = (1...2).map { index in
                 Resource(
-                    name: "\(name)-instance-1",
+                    name: "\(name)-instance-\(index)",
                     type: "aws:rds:ClusterInstance",
                     properties: [
                         "clusterIdentifier": clusterIdentifier,
@@ -157,25 +165,8 @@ extension AWS {
                     options: options,
                     context: context,
                     dependsOn: [cluster]
-                ),
-                Resource(
-                    name: "\(name)-instance-2",
-                    type: "aws:rds:ClusterInstance",
-                    properties: [
-                        "clusterIdentifier": clusterIdentifier,
-                        "instanceClass": "db.serverless",
-                        "engine": engine.name,
-                        "engineVersion": engine.version,
-                        "applyImmediately": true,
-                        "autoMinorVersionUpgrade": false,
-                        "promotionTier": 0,
-                        "publiclyAccessible": publiclyAccessible,
-                    ],
-                    options: options,
-                    context: context,
-                    dependsOn: [cluster]
-                ),
-            ]
+                )
+            }
         }
     }
 }
@@ -192,6 +183,25 @@ extension AWS.SQLDatabase {
             case .mysql:
                 return "aurora-mysql"
             }
+        }
+
+        // Aurora's initial database name has different constraints from
+        // the cluster identifier. Stages are already lowercase ASCII slugs.
+        func hasValidDatabaseNameFormat(_ value: String) -> Bool {
+            switch self {
+            case .postgres:
+                value.wholeMatch(of: /[a-zA-Z][a-zA-Z0-9_]{0,62}/) != nil
+            case .mysql:
+                value.wholeMatch(of: /[a-zA-Z0-9]{1,64}/) != nil
+            }
+        }
+
+        func defaultDatabaseName(stage: String) -> String {
+            if hasValidDatabaseNameFormat(stage) { return stage }
+            // Keep unusual branch names readable without conflating distinct
+            // stages that differ only in punctuation or a truncated suffix.
+            let prefix = stage.filter { $0.isLetter || $0.isNumber }.prefix(49)
+            return "db\(prefix)\(digest(stage, length: 12))"
         }
 
         public var version: String {

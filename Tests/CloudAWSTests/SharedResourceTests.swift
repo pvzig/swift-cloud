@@ -4,17 +4,8 @@ import Testing
 @testable import CloudCore
 
 struct SharedResourceTests {
-    private struct ProjectFixture: AWSProject {
-        var home: any HomeProvider { .local() }
-        func build() async throws -> Outputs { [:] }
-    }
-
-    private static func makeContext() -> Context {
-        Context(stage: "test", project: ProjectFixture(), package: .init(name: "app"), store: .init(), builder: .init())
-    }
-
     @Test func twoImageFunctionsShareInfrastructureAndRepeatedGrants() {
-        let context = Self.makeContext()
+        let context = makeContext()
         let topic = AWS.Topic("events", context: context)
         for name in ["reader", "writer"] {
             let function = AWS.Function(
@@ -38,7 +29,7 @@ struct SharedResourceTests {
 
     @Test func sameNameLinksWithDifferentPoliciesAreRejected() async {
         await #expect(processExitsWith: .failure) {
-            let function = AWS.Function("reader", targetName: "Worker", context: Self.makeContext())
+            let function = AWS.Function("reader", targetName: "Worker", context: makeContext())
             function.link(Link("documents", actions: ["s3:GetObject"]))
             function.link(Link("documents", actions: ["s3:PutObject"]))
         }

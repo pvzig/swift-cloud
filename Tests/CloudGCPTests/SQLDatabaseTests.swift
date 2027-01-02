@@ -37,9 +37,13 @@ struct SQLDatabaseTests {
         #expect(logicalDatabase["name"] as? String == "app")
         #expect(logicalDatabase["instance"] as? String == "${production-main.name}")
 
-        let role = try properties(type: "gcp:projects:IAMMember", in: context)
-        #expect(role["role"] as? String == "roles/cloudsql.client")
-        #expect(role["member"] as? String == "serviceAccount:${production-backend-service-account.email}")
+        let grants = context.store.resources.filter { $0.type == "gcp:projects:IAMMember" }
+        let roles = try grants.map { grant -> String in
+            let values = try properties(of: grant)
+            #expect(values["member"] as? String == "serviceAccount:${production-backend-service-account.email}")
+            return try #require(values["role"] as? String)
+        }
+        #expect(roles.sorted() == ["roles/cloudsql.client", "roles/cloudsql.instanceUser"])
 
         let user = try properties(type: "gcp:sql:User", in: context)
         #expect(user["type"] as? String == "CLOUD_IAM_SERVICE_ACCOUNT")

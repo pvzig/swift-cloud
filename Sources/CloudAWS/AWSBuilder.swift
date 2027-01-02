@@ -7,67 +7,51 @@ extension Builder {
         swiftBuildDirectory: String? = nil
     ) async throws {
         let swiftBuildDirectory = swiftBuildDirectory ?? architecture.swiftBuildLinuxDirectory
-        let releaseDirectory = "\(Context.buildDirectory)/\(swiftBuildDirectory)/release"
-        let binaryPath = "\(releaseDirectory)/\(targetName)"
-        let lambdaDirectory = "\(Context.buildDirectory)/lambda/\(targetName)"
-        let bootstrapPath = "\(lambdaDirectory)/bootstrap"
-        try? Files.removeDirectory(atPath: lambdaDirectory)
-        try? Files.createDirectory(atPath: lambdaDirectory)
-        try Files.copyFile(fromPath: binaryPath, toPath: bootstrapPath)
+        try await Self.packageLambda(
+            targetName: targetName, projectDirectory: Context.projectDirectory,
+            releaseDirectory: "\(Context.buildDirectory)/\(swiftBuildDirectory)/release",
+            archiveDirectory: "\(Context.buildDirectory)/lambda/\(targetName)")
+    }
+
+    static func packageLambda(
+        targetName: String, projectDirectory: String, releaseDirectory: String, archiveDirectory: String
+    ) async throws {
+        let arguments = try stageLambda(
+            targetName: targetName, projectDirectory: projectDirectory,
+            releaseDirectory: releaseDirectory, archiveDirectory: archiveDirectory)
+        try await shellOut(to: .name("zip"), arguments: arguments, workingDirectory: archiveDirectory)
+    }
+
+    static func stageLambda(
+        targetName: String, projectDirectory: String, releaseDirectory: String, archiveDirectory: String
+    ) throws -> [String] {
+        if Files.fileExists(atPath: archiveDirectory) {
+            try Files.removeDirectory(atPath: archiveDirectory)
+        }
+        try Files.createDirectory(atPath: archiveDirectory)
+        try Files.copyFile(fromPath: "\(releaseDirectory)/\(targetName)", toPath: "\(archiveDirectory)/bootstrap")
         var zipArguments = [
             "--recurse-paths",
             "--symlinks",
             "package.zip",
             "bootstrap",
         ]
-        for (fileName, filePath) in try Files.scanDirectory(atPath: releaseDirectory) {
-            guard fileName.hasSuffix("resources") else {
+        for (fileName, filePath) in try Files.scanDirectory(atPath: releaseDirectory).sorted(by: { $0.name < $1.name })
+        {
+            guard fileName.hasSuffix(".resources") else {
                 continue
             }
-            try Files.copyFile(fromPath: filePath, toPath: "\(lambdaDirectory)/\(fileName)")
+            try Files.copyFile(fromPath: filePath, toPath: "\(archiveDirectory)/\(fileName)")
             zipArguments.append(fileName)
         }
 
-        // Copy Content directory if it exists
-        let contentDirectory = "\(Context.projectDirectory)/Content"
-        if Files.fileExists(atPath: contentDirectory) {
-            let lambdaContentDirectory = "\(lambdaDirectory)/Content"
-            try Files.createDirectory(atPath: lambdaContentDirectory)
-            try Files.copyDirectory(fromPath: contentDirectory, toPath: lambdaContentDirectory)
-            zipArguments.append("Content")
+        for directory in ["Content", "Public", "Output", "Resources"] {
+            let source = "\(projectDirectory)/\(directory)"
+            guard Files.fileExists(atPath: source) else { continue }
+            try Files.copyDirectory(fromPath: source, toPath: "\(archiveDirectory)/\(directory)")
+            zipArguments.append(directory)
         }
 
-        // Copy Public directory if it exists
-        let publicDirectory = "\(Context.projectDirectory)/Public"
-        if Files.fileExists(atPath: publicDirectory) {
-            let lambdaPublicDirectory = "\(lambdaDirectory)/Public"
-            try Files.createDirectory(atPath: lambdaPublicDirectory)
-            try Files.copyDirectory(fromPath: publicDirectory, toPath: lambdaPublicDirectory)
-            zipArguments.append("Public")
-        }
-
-        // Copy Output directory if it exists
-        let outputDirectory = "\(Context.projectDirectory)/Output"
-        if Files.fileExists(atPath: outputDirectory) {
-            let lambdaOutputDirectory = "\(lambdaDirectory)/Output"
-            try Files.createDirectory(atPath: lambdaOutputDirectory)
-            try Files.copyDirectory(fromPath: outputDirectory, toPath: lambdaOutputDirectory)
-            zipArguments.append("Output")
-        }
-
-        // Copy Resources directory if it exists
-        let resourcesDirectory = "\(Context.projectDirectory)/Resources"
-        if Files.fileExists(atPath: resourcesDirectory) {
-            let lambdaResourcesDirectory = "\(lambdaDirectory)/Resources"
-            try Files.createDirectory(atPath: lambdaResourcesDirectory)
-            try Files.copyDirectory(fromPath: resourcesDirectory, toPath: lambdaResourcesDirectory)
-            zipArguments.append("Resources")
-        }
-
-        try await shellOut(
-            to: .name("zip"),
-            arguments: zipArguments,
-            workingDirectory: lambdaDirectory
-        )
+        return zipArguments
     }
 }

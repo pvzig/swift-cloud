@@ -38,4 +38,15 @@ struct SDKResourcesTests {
             try SDKResources.source(for: [aliases])
         }
     }
+
+    @Test func conflictingBindingKeysCannotSilentlyOverwrite() {
+        let aliases = LinkProperties(type: "demo", name: "app", properties: ["apiKey": "one", "api_key": "two"])
+        let conflict = SDKResources.GenerationError.duplicateEnvironmentKey("DEMO_APP_API_KEY")
+        #expect(throws: conflict) { try aliases.environmentVariables() }
+        #expect(throws: conflict) { try SDKResources.source(for: [aliases]) }
+
+        let first = LinkProperties(type: "demo", name: "app", properties: ["apiKey": "one"])
+        let second = LinkProperties(type: "demo", name: "app-api", properties: ["key": "two"])
+        #expect(throws: conflict) { try SDKResources.source(for: [first, second]) }
+    }
 }

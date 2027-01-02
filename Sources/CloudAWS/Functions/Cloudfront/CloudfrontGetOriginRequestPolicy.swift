@@ -6,13 +6,14 @@ extension AWS {
             public let name: String
         }
 
-        public static func getOriginRequestPolicy(name: String) -> Output<GetOriginRequestPolicy> {
+        public static func getOriginRequestPolicy(
+            name: String, provider: (any ResourceProvider)? = nil, context: Context = .current
+        ) -> Output<GetOriginRequestPolicy> {
+            let scope = provider.map { "-\($0.resource.chosenName)" } ?? ""
             let variable = Variable<GetOriginRequestPolicy>.invoke(
-                name: "\(name)-origin-request-policy",
+                name: "\(name)\(scope)-origin-request-policy",
                 function: "aws:cloudfront:getOriginRequestPolicy",
-                arguments: [
-                    "name": name
-                ]
+                arguments: ["name": name], provider: provider, context: context
             )
             return variable.output
         }

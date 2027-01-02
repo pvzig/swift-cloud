@@ -82,9 +82,7 @@ extension Command.RunCommand {
             backend: client.localProjectBackend(),
             config: context.store.projectSecretDefinitions,
             resources: context.store.pulumiResources(),
-            variables: context.store.variables.reduce(into: [:]) {
-                $0.merge($1.pulumiProjectVariables()) { $1 }
-            },
+            variables: try context.store.pulumiVariables(),
             outputs: outputs.pulumiProjectOutputs()
         )
 
@@ -123,6 +121,18 @@ extension Command.RunCommand {
 }
 
 extension Command.RunCommand {
+    func update(with context: Context, label: String, command: String, arguments: [String]) async throws {
+        let output: String
+        do {
+            let spinner = UI.spinner(label: label)
+            defer { spinner.stop() }
+            let prepared = try await prepare(with: context, for: .update)
+            output = try await prepared.mutate(
+                command, arguments: arguments, onEvent: { spinner.push($0.string()) })
+        }
+        UI.writeBlock(output)
+    }
+
     func execute(context: Context) async throws {
         try await Context.$current.withValue(context) {
             UI.writeHeader()

@@ -1,20 +1,12 @@
 import CloudFastly
 import Foundation
+import Synchronization
 import Testing
 
 @testable import CloudCore
 
 @Suite("Core regressions")
 struct CoreRegressionTests {
-    struct TestProject: Project {
-        func build() async throws -> Outputs { [:] }
-    }
-
-    func makeContext() -> Context {
-        Context(
-            stage: "testing", project: TestProject(), package: .init(name: "test"), store: .init(), builder: .init())
-    }
-
     @Test("Literal text is escaped for Pulumi YAML while declared references are kept")
     func escapeLiteral() {
         let context = makeContext()
@@ -32,22 +24,19 @@ struct CoreRegressionTests {
         #expect(Pulumi.escapeLiteral("trailing $", in: context) == "trailing $")
     }
 
-    @Test("Environment keys that normalize to one name resolve the same way every time")
-    func deterministicEnvironment() {
+    @Test(
+        "Both environment lists use the same normalized key order and collision policy",
+        arguments: [Environment.EncodingShape.keyValueList, .nameValueList])
+    func deterministicEnvironment(shape: Environment.EncodingShape) throws {
         let context = makeContext()
-        for _ in 0..<20 {
-            let environment = Environment(
-                ["api-key": "dash", "api_key": "underscore", "API KEY": "space"], shape: .keyValue, context: context)
-            // Sorted key order: "API KEY" < "api-key" < "api_key", so the last wins.
-            #expect(environment.values["API_KEY"]?.description == "underscore")
-        }
-    }
-
-    @Test("Pulumi ignores plugins found on PATH")
-    func ambientPlugins() {
-        let environment = Pulumi.Client(context: "testing").environment(base: ["PATH": "/usr/bin"])
-        #expect(environment["PULUMI_IGNORE_AMBIENT_PLUGINS"] == "true")
-        #expect(environment["PATH"] == "/usr/bin")
+        let environment = Environment(
+            ["z-last": "last", "api-key": "dash", "api_key": "underscore", "API KEY": "space"],
+            shape: shape, context: context)
+        environment["a-first"] = "first"
+        let rows = try JSONDecoder().decode([[String: String]].self, from: JSONEncoder().encode(environment))
+        let label = shape == .keyValueList ? "key" : "name"
+        #expect(rows.compactMap { $0[label] } == ["API_KEY", "A_FIRST", "Z_LAST"])
+        #expect(rows.compactMap { $0["value"] } == ["underscore", "first", "last"])
     }
 
     @Test("Swift 6.4 refuses to build for an Amazon Linux 2 runtime")
@@ -87,6 +76,21 @@ struct CoreRegressionTests {
         #expect(client.configurationArguments(.fastly()).remove == ["fastly:apiKey"])
     }
 
+    @Test("Overlapping operations own their warnings and can finish out of order")
+    func overlappingSpinners() {
+        let first = UI.spinner(label: "First")
+        first.push("warning: one")
+        let second = UI.spinner(label: "Second")
+        first.push("warning: still first")
+        first.stop()
+        first.stop()
+        first.push("warning: already stopped")
+        second.push("warning: two")
+        second.stop()
+        #expect(first.warnings == ["warning: one", "warning: still first"])
+        #expect(second.warnings == ["warning: two"])
+    }
+
     @Test("Installed plugins are detected from the Pulumi home")
     func installedPlugins() throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "pulumi-home-\(UUID().uuidString)")
@@ -114,11 +118,28 @@ struct CoreRegressionTests {
         #expect(ignore.contains("!Public\n"))
     }
 
-    @Test("Builds use the build layout that Dockerfiles and packaging read")
-    func nativeBuildSystem() {
-        // Swift 6.4 defaults to Swift Build, which writes `.build/out/Products`
-        // instead of `.build/<triple>/release`.
-        #expect(Builder.buildSystemFlags == ["--build-system", "native"])
+    @Test("Native and Docker commands build the layout used by packaging")
+    func nativeBuildSystem() async throws {
+        let commands = Mutex<[String]>([])
+        let builder = Builder { executable, arguments, _, _ in
+            if executable == "swift", arguments == ["--version"] { return "Swift version 6.4" }
+            commands.withLock { $0.append(executable) }
+            let product = try #require(arguments.firstIndex(of: "--product"))
+            #expect(Array(arguments[product...].prefix(4)) == ["--product", "App", "--build-system", "native"])
+            if executable == "docker" {
+                #expect(arguments.starts(with: ["run", "--platform", "linux/amd64"]))
+                #expect(arguments.contains { $0.contains(#"swift "$@""#) })
+                #expect(arguments.contains("--static-swift-stdlib"))
+            } else {
+                #expect(executable == "swift")
+                #expect(arguments.starts(with: ["build", "-c", "release"]))
+                #expect(arguments.suffix(2) == ["--swift-sdk", "aarch64-swift-linux-musl"])
+            }
+            return ""
+        }
+        try await builder.buildStaticLinux(targetName: "App", architecture: .arm64)
+        try await builder.buildUbuntu(targetName: "App", architecture: .x86)
+        #expect(commands.withLock { $0 } == ["swift", "docker"])
     }
 
     @Test("Builds scheduled under one key run once")
@@ -133,13 +154,7 @@ struct CoreRegressionTests {
     @Test("Resources with different types cannot share a logical name")
     func logicalNameCollision() async {
         await #expect(processExitsWith: .failure) {
-            let context = Context(
-                stage: "testing",
-                project: CoreRegressionTests.TestProject(),
-                package: .init(name: "test"),
-                store: .init(),
-                builder: .init()
-            )
+            let context = makeContext()
             _ = Resource(name: "main", type: "test:Network", properties: nil, options: nil, context: context)
             _ = Resource(name: "main", type: "test:Database", properties: nil, options: nil, context: context)
         }

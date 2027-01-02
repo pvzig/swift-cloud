@@ -58,19 +58,6 @@ public enum ShellExecutable {
 
 public typealias ShellEventHandler = @Sendable (ShellEvent) -> Void
 
-private actor ShellOutputBuffer {
-    private(set) var stdout = ""
-    private(set) var stderr = ""
-
-    func appendStdout(_ line: String) {
-        stdout += line + "\n"
-    }
-
-    func appendStderr(_ line: String) {
-        stderr += line + "\n"
-    }
-}
-
 private let shell = CommandRunner()
 
 @discardableResult

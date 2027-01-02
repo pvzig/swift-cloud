@@ -90,7 +90,7 @@ extension GCP {
                     CloudRunEnvironment(
                         environment: self.environment,
                         secrets: secretEnvironment,
-                        context: context
+                        references: context.store.references
                     )
                 ),
                 command: command,
@@ -388,7 +388,7 @@ extension GCP.CloudRunService {
                     environment,
                     secrets: secretEnvironment,
                     keysAreNormalized: false,
-                    context: context
+                    references: context.store.references
                 ),
                 command: [],
                 arguments: arguments,
@@ -552,7 +552,7 @@ extension GCP.CloudRunService {
         _ environment: [String: any Input<String>],
         secrets: [SecretEnvironmentVariable],
         keysAreNormalized: Bool = true,
-        context: Context
+        references: Store.References
     ) -> AnyEncodable {
         // Literal keys and secret names normalize through the same tokenizer, so
         // distinct inputs can land on one name. Cloud Run rejects duplicate env
@@ -570,7 +570,7 @@ extension GCP.CloudRunService {
             }
             .sorted { $0.name < $1.name }
             .filter { claimedNames.insert($0.name).inserted }
-            .map { AnyEncodable(["name": $0.name, "value": GCP.literal($0.value, context: context)]) }
+            .map { AnyEncodable(["name": $0.name, "value": GCP.literal($0.value, references: references)]) }
         return AnyEncodable(literalEnvironment + secrets.map(\.properties))
     }
 
@@ -679,7 +679,7 @@ extension GCP.CloudRunService {
 struct CloudRunEnvironment: Encodable, Sendable {
     let environment: Environment
     let secrets: [GCP.CloudRunService.SecretEnvironmentVariable]
-    let context: Context
+    let references: Store.References
 
     func encode(to encoder: Encoder) throws {
         // A caller can also add entries through the mutable environment after init.
@@ -694,7 +694,7 @@ struct CloudRunEnvironment: Encodable, Sendable {
         try GCP.CloudRunService.environmentProperties(
             values,
             secrets: secrets,
-            context: context
+            references: references
         ).encode(to: encoder)
     }
 }

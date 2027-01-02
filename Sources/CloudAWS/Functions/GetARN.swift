@@ -10,7 +10,8 @@ extension AWS {
         let variable = Variable<GetARN>.invoke(
             name: "\(resource.resource.chosenName)-arn",
             function: "aws:getArn",
-            arguments: ["arn": resource.arn]
+            arguments: ["arn": resource.arn],
+            context: resource.resource.context
         )
         return variable.output
     }

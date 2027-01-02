@@ -31,11 +31,11 @@ extension DigitalOcean {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            self.environment = Environment(environment, shape: .keyValueList)
+            self.environment = Environment(environment, shape: .keyValueList, context: context)
 
-            let dockerFilePath = Docker.Dockerfile.filePath(name)
+            let dockerFilePath = context.builder.dockerfilePath(name)
 
-            let architecture = Architecture.x86
+            let build = LinuxBuild(targetName: targetName, architecture: .x86, toolchain: .ubuntu)
 
             let repository = tokenize(context.stage, name)
 
@@ -54,7 +54,7 @@ extension DigitalOcean {
                     "push": true,
                     "dockerfile": ["location": dockerFilePath],
                     "context": ["location": Context.projectDirectory],
-                    "platforms": ["linux/\(architecture.dockerPlatform)"],
+                    "platforms": ["linux/\(build.architecture.dockerPlatform)"],
                     "tags": ["registry.digitalocean.com/\(registryName)/\(repository):latest"],
                     "registries": [
                         [
@@ -105,25 +105,10 @@ extension DigitalOcean {
                 context: context
             )
 
-            context.store.build {
-                let dockerFile: String
-                if let arguments = arguments {
-                    dockerFile = Docker.Dockerfile.ubuntu(
-                        targetName: targetName,
-                        architecture: architecture,
-                        port: instancePort,
-                        arguments: arguments
-                    )
-                } else {
-                    dockerFile = Docker.Dockerfile.ubuntu(
-                        targetName: targetName,
-                        architecture: architecture,
-                        port: instancePort
-                    )
-                }
-                try Docker.Dockerfile.write(dockerFile, to: dockerFilePath)
-                try await $0.builder.buildUbuntu(targetName: targetName, architecture: architecture)
-            }
+            build.prepareDockerfile(
+                build.ubuntuDockerfile(port: instancePort, arguments: arguments),
+                at: dockerFilePath, in: context.store)
+            build.schedule(in: context.store)
         }
     }
 }

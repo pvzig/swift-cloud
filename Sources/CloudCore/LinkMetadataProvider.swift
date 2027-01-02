@@ -12,12 +12,10 @@ extension LinkMetadataProvider {
     }
 
     public var environmentVariables: [String: any Input<String>] {
-        guard let properties else {
-            return [:]
-        }
-
-        return properties.properties.reduce(into: [:]) {
-            $0[properties.environmentKey($1.key)] = $1.value
+        do {
+            return try properties?.environmentVariables() ?? [:]
+        } catch {
+            preconditionFailure(String(describing: error))
         }
     }
 

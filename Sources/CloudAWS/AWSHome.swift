@@ -40,6 +40,10 @@ extension AWS {
             } catch let error as any AWSErrorType where error.errorCode == "AccessDenied" {
                 throw Error.itemAccessDenied(bucket: bucketName, key: key)
             }
+            return try await Self.decodeItem(response)
+        }
+
+        static func decodeItem<T: HomeProviderItem>(_ response: S3.GetObjectOutput) async throws -> T {
             // Pulumi state grows with the stack, so read the whole object rather
             // than a fixed cap that would eventually block every command.
             let limit = response.contentLength.map { Int(clamping: $0) } ?? Self.maximumItemSize

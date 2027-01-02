@@ -22,12 +22,15 @@ extension AWS {
             options: Resource.Options? = nil,
             context: Context = .current
         ) {
-            self.availabilityZoneId = azId ?? Self.availabilityZones.output.keyPath(context.region)[0]
+            // Pulumi YAML types the zone table as an object. Its regional
+            // properties require dot access, followed by the list index.
+            self.availabilityZoneId = azId ?? Self.availabilityZones(in: context).output.keyPath(context.region)[0]
 
             let suffix = Random.Text(
                 "\(chosenName)-suffix",
                 length: 6,
-                casing: [.lower]
+                casing: [.lower],
+                context: context
             )
 
             self.name =
@@ -54,9 +57,17 @@ extension AWS {
 }
 
 extension AWS.ExpressBucket {
-    public static let availabilityZones: Variable<[String: [String]]> = .init(
+    public static var availabilityZones: Variable<[String: [String]]> {
+        availabilityZones(in: .current)
+    }
+
+    private static func availabilityZones(in context: Context) -> Variable<[String: [String]]> {
+        .init(zoneTable, context: context)
+    }
+
+    private static let zoneTable = VariableDefinition(
         name: "s3-express-azs",
-        definition: [
+        value: [
             "us-east-1": ["use1-az4", "use1-az5", "use1-az6"],
             "us-east-2": ["use2-az1", "use2-az2"],
             "us-west-2": ["usw2-az1", "usw2-az3", "usw2-az4"],
@@ -64,8 +75,7 @@ extension AWS.ExpressBucket {
             "ap-northeast-1": ["apne1-az1", "apne1-az4"],
             "eu-west-1": ["euw1-az1", "euw1-az3"],
             "eu-north-1": ["eun1-az1", "eun1-az2", "eun1-az3"],
-        ]
-    )
+        ])
 }
 
 extension AWS.ExpressBucket: Linkable {

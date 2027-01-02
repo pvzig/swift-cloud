@@ -1,5 +1,6 @@
 import ConsoleKitTerminal
 import Foundation
+import Synchronization
 
 extension UI {
     public static func newLine() {
@@ -100,133 +101,81 @@ extension UI {
 }
 
 extension UI {
-    public final class Spinner: @unchecked Sendable {
-        fileprivate static let shared = Spinner()
+    public final class Spinner: Sendable {
+        /// Only one indicator can own the terminal. An enclosing command can
+        /// finish while a concurrent download is still displaying its progress.
+        private struct Display: Sendable {
+            var active: [Spinner] = []
+            var indicator: ActivityIndicator<CustomActivity>?
 
-        private let queue = DispatchQueue(label: "com.swift.cloud.ui.spinner")
+            mutating func redraw(lines: [Substring] = []) {
+                if let indicator {
+                    indicator.succeed()
+                    cli.clear(lines: 1)
+                    self.indicator = nil
+                }
+                guard let label = active.last?.label else { return }
 
-        private let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
-        private var _labels: [String] = []
-        private var labels: [String] {
-            get { queue.sync { _labels } }
-            set { queue.sync { _labels = newValue } }
-        }
-
-        private var _spinner: ActivityIndicator<CustomActivity>?
-        private var spinner: ActivityIndicator<CustomActivity>? {
-            get { queue.sync { _spinner } }
-            set { queue.sync { _spinner = newValue } }
-        }
-
-        private var _warnings: [String] = []
-        public var warnings: [String] {
-            queue.sync { _warnings }
-        }
-
-        private init() {}
-
-        fileprivate func start(_ label: String) {
-            spinner?.succeed()
-            queue.sync { _warnings = [] }
-            labels.append(label)
-            spinner = cli.customActivity(
-                frames: frames.map { "\($0) \(label)\n" },
-                success: "",
-                failure: ""
-            )
-            if labels.count > 1 {
-                cli.clear(lines: 1)
+                let frames = Spinner.frames.map { frame in
+                    var fragments: [ConsoleTextFragment] = [
+                        .init(string: "\(frame) \(label)\n", style: .init(color: .cyan, isBold: false))
+                    ]
+                    for line in lines {
+                        fragments.append(.init(string: "  └─  ", style: .init(color: .yellow, isBold: false)))
+                        fragments.append(.init(string: "\(line)\n", style: .init(color: nil, isBold: false)))
+                    }
+                    return ConsoleText(fragments: fragments)
+                }
+                indicator = cli.customActivity(frames: frames, success: "", failure: "")
+                indicator?.start()
             }
-            spinner?.start()
+        }
+
+        private static let display = Mutex(Display())
+        private static let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        private let label: String
+        private let messages = Mutex([String]())
+
+        public var warnings: [String] { messages.withLock { $0 } }
+
+        fileprivate init(label: String) {
+            self.label = label
+            Self.display.withLock {
+                $0.active.append(self)
+                $0.redraw()
+            }
         }
 
         public func push(_ line: String?) {
-            guard let label = labels.last, let line = line else {
-                return
+            guard let line, line != "." else { return }
+            Self.display.withLock { display in
+                guard display.active.contains(where: { $0 === self }) else { return }
+                if line.isWarning { messages.withLock { $0.append(line) } }
+                guard display.active.last === self else { return }
+                let width = max(0, cli.size.width - 10)
+                let lines = line.split(separator: .newlineSequence)
+                    .map { sanitizeLine(String($0)).prefix(width) }
+                    .filter { !$0.isEmpty }
+                    .suffix(3)
+                if !lines.isEmpty { display.redraw(lines: Array(lines)) }
             }
-
-            guard line != "." else {
-                return
-            }
-
-            if line.isWarning {
-                queue.sync { _warnings.append(line) }
-            }
-
-            var lines =
-                line
-                .split(separator: .newlineSequence)
-                .map { sanitizeLine($0.description) }
-                .map { $0.prefix(max(0, cli.size.width - 10)) }
-                .filter { !$0.isEmpty }
-
-            guard !lines.isEmpty else {
-                return
-            }
-
-            if lines.count > 3 {
-                lines = Array(lines.suffix(3))
-            }
-
-            spinner?.succeed()
-            spinner = cli.customActivity(
-                frames: frames.map { frame in
-                    var fragments: [ConsoleTextFragment] = [
-                        .init(
-                            string: "\(frame) \(label)\n",
-                            style: .init(color: .cyan, isBold: false)
-                        )
-                    ]
-                    for line in lines {
-                        fragments.append(
-                            .init(
-                                string: "  └─  ",
-                                style: .init(color: .yellow, isBold: false)
-                            )
-                        )
-                        fragments.append(
-                            .init(
-                                string: "\(line)\n",
-                                style: .init(color: nil, isBold: false)
-                            )
-                        )
-                    }
-                    return ConsoleText(fragments: fragments)
-                },
-                success: "",
-                failure: ""
-            )
-            cli.clear(lines: 1)
-            spinner?.start()
         }
 
         public func stop() {
-            spinner?.succeed()
-            labels.removeLast()
-            cli.clear(lines: 1)
-            if let label = labels.last {
-                spinner = cli.customActivity(
-                    frames: frames.map { "\($0) \(label)\n" },
-                    success: "",
-                    failure: ""
-                )
-                spinner?.start()
+            Self.display.withLock { display in
+                guard let index = display.active.firstIndex(where: { $0 === self }) else { return }
+                display.active.remove(at: index)
+                if index == display.active.count { display.redraw() }
             }
         }
 
-        private func sanitizeLine(_ input: String?) -> String {
-            guard let input, !input.isEmpty else {
-                return ""
-            }
+        private func sanitizeLine(_ input: String) -> String {
             let regex = try! Regex("[^0-9A-Za-z+-_.,:;!? ]")
             return input.replacing(regex, with: "").trimmingCharacters(in: .whitespaces)
         }
     }
 
     public static func spinner(label: String) -> Spinner {
-        let spinner = Spinner.shared
-        spinner.start(label)
-        return spinner
+        Spinner(label: label)
     }
 }

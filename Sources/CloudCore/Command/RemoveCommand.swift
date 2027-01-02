@@ -11,20 +11,9 @@ extension Command {
         @OptionGroup var options: Options
 
         func invoke(with context: Context) async throws {
-            let spinner = UI.spinner(label: "Removing application")
-            do {
-                let prepared = try await prepare(with: context, for: .update)
-                let output = try await prepared.mutate(
-                    "destroy",
-                    arguments: ["--continue-on-error", "--skip-preview", "--yes"],
-                    onEvent: { spinner.push($0.string()) }
-                )
-                spinner.stop()
-                UI.writeBlock(output)
-            } catch {
-                spinner.stop()
-                throw error
-            }
+            try await update(
+                with: context, label: "Removing application", command: "destroy",
+                arguments: ["--continue-on-error", "--skip-preview", "--yes"])
         }
     }
 }

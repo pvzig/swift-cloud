@@ -5,19 +5,113 @@ public protocol ResourceProvider: Sendable {
     var resource: Resource { get }
 }
 
-public struct Resource: Sendable {
-    public let chosenName: String
-    public let type: String
-    public let context: Context
-    public let properties: AnyEncodable?
-    public let dependsOn: [any ResourceProvider]?
-    public let options: Options?
-    public let existingId: String?
-    public let maxNameLength: Int
+/// Providers with extra defaults can restore their typed handle on a shared
+/// resource. The factory captures configuration only, never the original handle.
+package protocol RegisteredProvider: ResourceProvider {
+    var bindProvider: @Sendable (Resource) -> any ResourceProvider { get }
+}
 
-    /// The Pulumi logical name. Computed once because every output reference
-    /// and dependency edge renders it.
-    let internalName: String
+public struct Resource: Sendable {
+    /// The store owns declarations and edges. Only a handle handed to a
+    /// caller owns the context, so a handle can safely outlive its builder.
+    final class Declaration: Sendable {
+        let chosenName: String
+        let type: String
+        let properties: AnyEncodable?
+        let dependsOn: [Declaration]?
+        let options: RegisteredOptions?
+        let existingId: String?
+        let maxNameLength: Int
+        let internalName: String
+
+        init(
+            name: String, type: String, properties: AnyEncodable?, options: Options?,
+            context: Context, dependsOn: [any ResourceProvider]?, existingId: String?, maxNameLength: Int
+        ) {
+            chosenName = name
+            self.type = type
+            let provider = options?.provider as? any ResourcePropertyProvider
+            self.properties = provider?.resourceProperties(properties, in: context) ?? properties
+            self.dependsOn = dependsOn?.map { $0.resource.declaration }
+            self.options = options.map(RegisteredOptions.init)
+            self.existingId = existingId
+            self.maxNameLength = maxNameLength
+            internalName = tokenize(context.stage, name, maxLength: maxNameLength)
+        }
+
+        var output: Output<Any> { .init(prefix: "", root: internalName, path: []) }
+
+        func render(in store: Store) -> Pulumi.Project.Resource {
+            let options = store.renderOptions(for: self)
+            let version = store.references.pluginVersion(for: type, resourceName: internalName)
+            var seen = Set<String>()
+            let dependencies = ((options?.dependsOn ?? []) + (dependsOn ?? [])).filter {
+                seen.insert($0.internalName).inserted
+            }
+            return .init(
+                type: type,
+                properties: properties,
+                options: dependencies.isEmpty && options == nil && version == nil
+                    ? nil
+                    : .init(
+                        dependsOn: dependencies.isEmpty ? nil : dependencies.map(\.output),
+                        protect: options?.protect,
+                        provider: options?.provider?.output,
+                        version: version),
+                get: existingId.map { .init(id: $0) }
+            )
+        }
+    }
+
+    struct RegisteredOptions: Sendable {
+        var dependsOn: [Declaration]?
+        var protect: Bool?
+        var provider: Declaration?
+        private let bindProvider: (@Sendable (Resource) -> any ResourceProvider)?
+
+        init(_ options: Options = .init()) {
+            dependsOn = options.dependsOn?.map { $0.resource.declaration }
+            protect = options.protect
+            provider = options.provider?.resource.declaration
+            bindProvider = (options.provider as? any RegisteredProvider)?.bindProvider
+        }
+
+        func bound(to context: Context) -> Options {
+            Options(
+                dependsOn: dependsOn?.map { Resource($0, context: context) },
+                protect: protect,
+                provider: provider.map {
+                    let resource = Resource($0, context: context)
+                    return bindProvider?(resource) ?? resource
+                }
+            )
+        }
+    }
+
+    let declaration: Declaration
+    public let context: Context
+    public var chosenName: String { declaration.chosenName }
+    public var type: String { declaration.type }
+    public var properties: AnyEncodable? { declaration.properties }
+    public var existingId: String? { declaration.existingId }
+    public var maxNameLength: Int { declaration.maxNameLength }
+    var internalName: String { declaration.internalName }
+
+    // Preserve the concrete provider on public handles for provider-specific
+    // defaults. Stored dependency edges need only the declaration.
+    private let originalOptions: Options?
+    private let originalDependencies: [any ResourceProvider]?
+    public var options: Options? { originalOptions ?? declaration.options?.bound(to: context) }
+    public var dependsOn: [any ResourceProvider]? {
+        originalDependencies ?? declaration.dependsOn?.map { Resource($0, context: context) }
+    }
+
+    init(_ declaration: Declaration, context: Context) {
+        self.declaration = declaration
+        self.context = context
+        originalOptions = nil
+        originalDependencies = nil
+    }
 
     public init(
         name: String,
@@ -66,42 +160,19 @@ public struct Resource: Sendable {
         existingId: String? = nil,
         maxNameLength: Int = 55
     ) {
-        self.chosenName = name
-        self.type = type
         self.context = context
-        let propertyProvider = options?.provider as? any ResourcePropertyProvider
-        self.properties = propertyProvider?.resourceProperties(properties, in: context) ?? properties
-        self.dependsOn = dependsOn
-        self.options = options
-        self.existingId = existingId
-        self.maxNameLength = maxNameLength
-        self.internalName = tokenize(context.stage, name, maxLength: maxNameLength)
+        self.originalOptions = options
+        self.originalDependencies = dependsOn
+        declaration = Declaration(
+            name: name, type: type, properties: properties, options: options, context: context,
+            dependsOn: dependsOn, existingId: existingId, maxNameLength: maxNameLength)
     }
 
     func pulumiProjectResources() -> Pulumi.Project.Resources {
         [internalName: pulumiDefinition]
     }
 
-    var pulumiDefinition: Pulumi.Project.Resource {
-        let options = context.store.renderOptions(for: self)
-        let version = context.store.pluginVersion(for: type, resourceName: internalName)
-        var dependencyNames = Set<String>()
-        let dependencies = ((options?.dependsOn ?? []) + (dependsOn ?? [])).filter {
-            dependencyNames.insert($0.resource.internalName).inserted
-        }
-        return .init(
-            type: type,
-            properties: properties,
-            options: dependencies.isEmpty && options == nil && version == nil
-                ? nil
-                : .init(
-                    dependsOn: dependencies.isEmpty ? nil : dependencies.map { $0.output },
-                    protect: options?.protect,
-                    provider: options?.provider?.output,
-                    version: version),
-            get: existingId.map { .init(id: $0) }
-        )
-    }
+    var pulumiDefinition: Pulumi.Project.Resource { declaration.render(in: context.store) }
 }
 
 /// A custom provider that rewrites provider-owned resource defaults before

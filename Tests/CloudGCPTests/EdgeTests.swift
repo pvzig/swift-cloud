@@ -68,7 +68,7 @@ struct EdgeTests {
 
     @Test("Changing a hostname creates a new certificate instead of replacing one in use")
     func certificateFollowsHostname() throws {
-        func certificate(hostname: String) throws -> Resource {
+        func certificate(hostname: String) throws -> (logical: String, physical: String) {
             let context = makeContext()
             let dns = GCP.DNS("example-zone", zoneName: "example.com", context: context)
             let service = GCP.CloudRunService(
@@ -77,7 +77,7 @@ struct EdgeTests {
                 ingress: .internalLoadBalancer,
                 context: context
             )
-            _ = GCP.HTTPSLoadBalancer(
+            let edge = GCP.HTTPSLoadBalancer(
                 "api-edge",
                 service: service,
                 domainName: .init(hostname: hostname, dns: dns),
@@ -87,15 +87,18 @@ struct EdgeTests {
             let backend = try properties(type: "gcp:compute:BackendService", in: context)
             let logConfig = try #require(backend["logConfig"] as? [String: Any])
             #expect(logConfig["sampleRate"] as? Double == 0.1)
-            return try resource(type: "gcp:compute:ManagedSslCertificate", in: context)
+            let proxy = try properties(of: edge.proxy)
+            #expect(proxy["sslCertificates"] as? [String] == [edge.certificate.id.description])
+            let physicalName = try #require(try properties(of: edge.certificate)["name"] as? String)
+            return (edge.certificate.internalName, physicalName)
         }
 
         // A different logical name lets Pulumi create the new certificate, move
         // the proxy to it, and only then delete the old one.
         let old = try certificate(hostname: "api.example.com")
         let new = try certificate(hostname: "www.example.com")
-        #expect(old.chosenName != new.chosenName)
-        #expect(try properties(of: old)["name"] as? String != properties(of: new)["name"] as? String)
+        #expect(old.logical != new.logical)
+        #expect(old.physical != new.physical)
     }
 
     @Test("CDN routes Cloud Run, Cloud Storage, and external origins by path")
@@ -134,21 +137,24 @@ struct EdgeTests {
         let matcher = try #require(matchers.first)
         let rules = try #require(matcher["pathRules"] as? [[String: Any]])
         #expect(rules.count == 2)
-        #expect(rules.contains { $0["paths"] as? [String] == ["/assets/*"] })
-        #expect(rules.contains { $0["paths"] as? [String] == ["/images/*"] })
-
-        let externalBackend = try properties(
+        let bucketBackend = try resource(type: "gcp:compute:BackendBucket", in: context)
+        let external = try resource(
             type: "gcp:compute:BackendService",
             in: context,
             chosenName: "web-edge-origin-\(digest("/images/*"))-backend"
         )
+        for (path, backend) in [("/assets/*", bucketBackend), ("/images/*", external)] {
+            let rule = try #require(rules.first { $0["paths"] as? [String] == [path] })
+            #expect(rule["service"] as? String == backend.id.description)
+        }
+        let externalBackend = try properties(of: external)
         #expect(externalBackend["protocol"] as? String == "HTTPS")
         #expect(externalBackend["customRequestHeaders"] as? [String] == ["Host: images.example.net"])
     }
 
     @Test("Reordering CDN origins keeps every origin's resources")
     func reorderedOrigins() throws {
-        func originNames(reversed: Bool) -> [String] {
+        func originsByName(reversed: Bool) throws -> [String: String] {
             let context = makeContext()
             let dns = GCP.DNS("example-zone", zoneName: "example.com", context: context)
             let bucket = GCP.Bucket("assets", context: context)
@@ -157,20 +163,27 @@ struct EdgeTests {
                 .external(hostname: "images.example.net", path: "/images/*"),
                 .external(hostname: "video.example.net", path: "/video/*"),
             ]
-            _ = GCP.CDN(
+            let cdn = GCP.CDN(
                 "web-edge",
                 origins: reversed ? origins.reversed() : origins,
                 domainName: .init(hostname: "www.example.com", dns: dns),
                 context: context
             )
-            return context.store.resources.map(\.chosenName).filter { $0.contains("origin") }.sorted()
+            return try definitionsByName(cdn.originBackends + cdn.networkEndpointGroups + cdn.networkEndpoints)
         }
 
-        #expect(originNames(reversed: false) == originNames(reversed: true))
+        let forward = try originsByName(reversed: false)
+        let reverse = try originsByName(reversed: true)
+        // The bucket has one backend. Each external origin also has an endpoint and group.
+        #expect(forward.count == 7)
+        #expect(forward == reverse)
     }
 
-    @Test("Serverless network endpoint groups follow the Cloud Run service's region")
-    func serverlessEndpointGroupRegion() throws {
+    @Test(
+        "Serverless network endpoint groups follow the Cloud Run service's region",
+        arguments: [GCP.Region.europeWest1, .usWest1]
+    )
+    func serverlessEndpointGroupRegion(region: GCP.Region) throws {
         // A serverless NEG must live in the same region as its Cloud Run service,
         // which is not necessarily the project's default region.
         let context = makeContext()
@@ -178,7 +191,7 @@ struct EdgeTests {
         let service = GCP.CloudRunService(
             "api",
             image: "us-docker.pkg.dev/example/api:latest",
-            location: .europeWest1,
+            location: region,
             ingress: .internalLoadBalancer,
             context: context
         )
@@ -196,6 +209,7 @@ struct EdgeTests {
         )
 
         #expect(context.gcpRegion.rawValue == "us-east1")
+        #expect(try properties(of: service.service)["location"] as? String == region.rawValue)
         let loadBalancerGroup = try properties(
             type: "gcp:compute:RegionNetworkEndpointGroup",
             in: context,
@@ -209,28 +223,6 @@ struct EdgeTests {
             chosenName: "api-cdn-origin-\(digest("*"))-neg"
         )
         #expect(cdnGroup["region"] as? String == "${testing-api.location}")
-    }
-
-    @Test("The load balancer always follows the service region")
-    func loadBalancerServiceRegion() throws {
-        let context = makeContext()
-        let dns = GCP.DNS("example-zone", zoneName: "example.com", context: context)
-        let service = GCP.CloudRunService(
-            "api",
-            image: "us-docker.pkg.dev/example/api:latest",
-            location: .usWest1,
-            ingress: .internalLoadBalancer,
-            context: context
-        )
-        _ = GCP.HTTPSLoadBalancer(
-            "api-edge",
-            service: service,
-            domainName: .init(hostname: "api.example.com", dns: dns),
-            context: context
-        )
-
-        let group = try properties(type: "gcp:compute:RegionNetworkEndpointGroup", in: context)
-        #expect(group["region"] as? String == "${testing-api.location}")
     }
 
     @Test("Edge physical names include suffixes within the Compute limit")
@@ -259,12 +251,7 @@ struct EdgeTests {
             context: context
         )
 
-        for computeResource in context.store.resources where computeResource.type.hasPrefix("gcp:compute:") {
-            let resourceProperties = try properties(of: computeResource)
-            if let physicalName = resourceProperties["name"] as? String {
-                #expect(physicalName.count <= 63)
-            }
-        }
+        try checkComputeNameLimits(in: context)
     }
 
     @Test("DNS records normalize dynamic trailing dots and expose a dot-free FQDN")
@@ -382,38 +369,6 @@ struct EdgeTests {
                 context: context
             )
         }
-    }
-
-    @Test("Managed certificate names change with the hostname")
-    func certificateRevisionName() throws {
-        func certificateName(hostname: String) throws -> String {
-            let context = makeContext()
-            let service = GCP.CloudRunService(
-                "api",
-                image: "us-docker.pkg.dev/example/api:latest",
-                ingress: .internalLoadBalancer,
-                context: context
-            )
-            _ = GCP.HTTPSLoadBalancer(
-                "api-edge",
-                service: service,
-                domainName: .init(
-                    hostname: hostname,
-                    dns: GCP.DNS("example-zone", zoneName: "example.com", context: context)
-                ),
-                context: context
-            )
-            let certificate = try properties(
-                type: "gcp:compute:ManagedSslCertificate",
-                in: context
-            )
-            return try #require(certificate["name"] as? String)
-        }
-
-        #expect(
-            try certificateName(hostname: "api.example.com")
-                != certificateName(hostname: "new.example.com")
-        )
     }
 }
 

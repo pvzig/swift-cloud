@@ -172,12 +172,7 @@ struct NetworkingTests {
         let cache = try properties(type: "gcp:redis:Instance", in: context)
         #expect((cache["name"] as? String)?.count == 40)
 
-        for computeResource in context.store.resources where computeResource.type.hasPrefix("gcp:compute:") {
-            let resourceProperties = try properties(of: computeResource)
-            if let physicalName = resourceProperties["name"] as? String {
-                #expect(physicalName.count <= 63)
-            }
-        }
+        try checkComputeNameLimits(in: context)
     }
 
     @Test("Ingress firewall rules require an explicit source")

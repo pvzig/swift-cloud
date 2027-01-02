@@ -216,11 +216,10 @@ struct DataAndLookupTests {
     }
 
     @Test("Firestore indexes keep their logical names when reordered")
-    func firestoreIndexNames() {
-        func names(_ indexes: [GCP.FirestoreDatabase.Index]) -> [String] {
-            let context = makeContext()
-            return GCP.FirestoreDatabase("documents", indexes: indexes, context: context)
-                .indexes.map(\.chosenName).sorted()
+    func firestoreIndexNames() throws {
+        func definitions(_ indexes: [GCP.FirestoreDatabase.Index]) throws -> [String: String] {
+            let database = GCP.FirestoreDatabase("documents", indexes: indexes, context: makeContext())
+            return try definitionsByName(database.indexes)
         }
         let byRoom = GCP.FirestoreDatabase.Index(
             collection: "messages",
@@ -230,8 +229,10 @@ struct DataAndLookupTests {
             collection: "messages",
             fields: [.ascending("authorID"), .descending("createdAt")]
         )
-        #expect(names([byRoom, byAuthor]) == names([byAuthor, byRoom]))
-        #expect(Set(names([byRoom, byAuthor])).count == 2)
+        let forward = try definitions([byRoom, byAuthor])
+        let reverse = try definitions([byAuthor, byRoom])
+        #expect(forward.count == 2)
+        #expect(forward == reverse)
     }
 
     @Test("Explicit Spanner display names obey the API length range")

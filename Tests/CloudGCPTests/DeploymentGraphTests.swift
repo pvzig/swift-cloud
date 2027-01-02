@@ -204,15 +204,47 @@ struct DeploymentGraphTests {
         _ = GCP.Compute.getSubnetwork(name: "private", context: context)
         _ = GCP.DNS.getManagedZone(name: "example-zone", context: context)
 
-        let resources = context.store.resources.reduce(into: Pulumi.Project.Resources()) {
-            $0.merge($1.pulumiProjectResources()) { _, new in new }
-        }
-        let encoded = try JSONEncoder().encode(resources)
-        #expect(encoded.isEmpty == false)
-        #expect(resources.count == context.store.resources.count)
+        let resources = context.store.pulumiResources()
+        _ = try JSONEncoder().encode(resources)
+        #expect(Set(resources.keys) == Set(context.store.resources.map(\.internalName)))
+        #expect(resources.values.filter { $0.type == "gcp:projects:Service" }.count == apis.count)
         #expect(resources.count >= 90)
         #expect(context.store.builds.count == 1)
         // Four lookups plus the Cloud Storage service agent for the Eventarc trigger.
         #expect(context.store.variables.count == 5)
+    }
+
+    @Test("Late-bound links and invokes still encode after their project is released")
+    func graphLifetime() throws {
+        weak var previous: Context?
+        weak var previousStore: Store?
+        let resources: Pulumi.Project.Resources
+        let variables: Pulumi.Project.Variables
+        do {
+            let context = makeContext()
+            previous = context
+            previousStore = context.store
+            _ = GCP.getProject(context: context)
+            let provider = GCP.Provider("data", projectID: "other", context: context)
+            let identity = GCP.ServiceAccount("worker", options: .provider(provider), context: context)
+            let topic = GCP.Topic("events", options: .provider(provider), context: context)
+            _ = GCP.CloudRunWorkerPool(
+                "jobs", image: "worker", serviceAccount: identity, scaling: .automatic(maximumInstances: 2),
+                environment: ["target": "topic=\(topic.id)"], options: .provider(provider), context: context
+            ).link(topic)
+            resources = context.store.pulumiResources()
+            variables = try context.store.pulumiVariables()
+        }
+        #expect(previous == nil)
+        #expect(previousStore == nil)
+        let fields = try #require(resources["testing-jobs"]?.properties)
+        let encoded = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+        #expect(encoded.contains("TOPIC_EVENTS_PROJECT"))
+        #expect(encoded.contains("topic=${testing-events.id}"))
+        let data = try JSONEncoder().encode(variables)
+        let lookup = try #require((JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])?.values.first)
+        let invoke = try #require(lookup["fn::invoke"] as? [String: Any])
+        let options = try #require(invoke["options"] as? [String: String])
+        #expect(options["version"] == Pulumi.Plugin.gcp.version)
     }
 }

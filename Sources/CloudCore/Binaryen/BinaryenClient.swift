@@ -1,4 +1,3 @@
-import AsyncHTTPClient
 import Foundation
 
 // https://github.com/WebAssembly/binaryen/releases
@@ -14,10 +13,11 @@ extension Binaryen {
         public let version: String
 
         public var isSetup: Bool {
-            Files.fileExists(atPath: executablePath)
+            installer.isInstalled
         }
 
         public init(version: String = BinaryenVersion) {
+            precondition(!version.isEmpty && !version.contains("/"), "A CLI version must be a single path component.")
             self.version = version
         }
     }
@@ -28,13 +28,20 @@ extension Binaryen.Client {
         "\(Context.cloudBinDirectory)/binaryen-\(version)"
     }
 
+    private var installer: CLIInstaller {
+        CLIInstaller(
+            directory: URL(filePath: binaryenPath), executable: "bin/wasm-opt",
+            downloadFailed: SetupError.downloadFailed, extractionFailed: SetupError.extractionFailed)
+    }
+
     private var executablePath: String {
-        "\(binaryenPath)/bin/wasm-opt"
+        installer.directory.appending(path: installer.executable).path
     }
 }
 
 extension Binaryen.Client {
     public func setup() async throws {
+        guard !isSetup else { return }
         let spinner = UI.spinner(label: "Installing Swift Cloud")
         defer { spinner.stop() }
 
@@ -43,43 +50,7 @@ extension Binaryen.Client {
         let url =
             "https://github.com/WebAssembly/binaryen/releases/download/version_\(version)/binaryen-version_\(version)-\(arch)-\(platform).tar.gz"
 
-        // Create cli directory if it doesn't exist
-        try Files.createDirectory(atPath: binaryenPath)
-
-        // Download Binaryen CLI
-        let downloadPath = "\(Context.cloudAssetsDirectory)/binaryen-\(version)-\(platform).tar.gz"
-
-        let httpClient = HTTPClient.shared
-
-        let request = HTTPClientRequest(url: url)
-        let response = try await httpClient.execute(request, timeout: .seconds(120))
-
-        guard response.status == .ok else {
-            throw SetupError.downloadFailed
-        }
-
-        guard let contentLength = response.headers["content-length"].first.flatMap(Int.init) else {
-            throw SetupError.downloadFailed
-        }
-
-        let body = try await response.body.collect(upTo: contentLength)
-        let data = Data(body.readableBytesView)
-
-        try Files.createFile(atPath: downloadPath, contents: data)
-
-        // Extract the archive
-        try await shellOut(
-            to: .path("/usr/bin/tar"),
-            arguments: ["-xzf", downloadPath, "-C", binaryenPath, "--strip-components=1"]
-        )
-
-        // Clean up the downloaded archive
-        try Files.removeFile(atPath: downloadPath)
-
-        // Verify that the Binaryen CLI was successfully installed
-        guard Files.fileExists(atPath: executablePath) else {
-            throw SetupError.extractionFailed
-        }
+        try await installer.install(from: url)
     }
 }
 

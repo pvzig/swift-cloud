@@ -4,7 +4,7 @@ import Testing
 
 struct GraphRegistrationTests {
     @Test func concurrentGraphConstruction() async {
-        let context = CoreRegressionTests().makeContext()
+        let context = makeContext()
         let environment = Environment(shape: .keyValue, context: context)
         let count = 250
         await withTaskGroup(of: Void.self) { tasks in
@@ -35,11 +35,42 @@ struct GraphRegistrationTests {
 
     @Test func duplicateOrdinaryDeclarationsFailEvenForSameType() async {
         await #expect(processExitsWith: .failure) {
-            let context = CoreRegressionTests().makeContext()
+            let context = makeContext()
             _ = Resource(
                 name: "assets", type: "test:Bucket", properties: ["project": "one"], options: nil, context: context)
             _ = Resource(
                 name: "assets", type: "test:Bucket", properties: ["project": "two"], options: nil, context: context)
         }
+    }
+
+    @Test func contextReleasesItsGraph() throws {
+        weak var previous: Context?
+        weak var store: Store?
+        do {
+            let context = makeContext()
+            previous = context
+            store = context.store
+            let provider = Resource(
+                name: "provider", type: "pulumi:providers:demo", properties: nil, options: nil, context: context)
+            let bucket = Resource.shared(
+                name: "bucket", type: "demo:Bucket", properties: nil,
+                options: .provider(provider), context: context, dependsOn: [provider])
+            context.store.mergeOptions(.dependsOn([provider]).protect(), into: bucket)
+            _ = Variable<String>.invoke(name: "name", function: "demo:getName", context: context)
+            #expect(bucket.pulumiDefinition.options?.dependsOn?.count == 1)
+            #expect(bucket.pulumiDefinition.options?.protect == true)
+            #expect(try context.store.pulumiVariables().count == 1)
+        }
+        #expect(previous == nil)
+        #expect(store == nil)
+    }
+
+    @Test func escapedResourceRetainsItsContext() throws {
+        let bucket = Resource(
+            name: "bucket", type: "demo:Bucket", properties: nil, options: nil, context: makeContext())
+        let store = bucket.context.store
+        let lookup = try #require(store.resource(type: "demo:Bucket", chosenName: "bucket"))
+        #expect(lookup.context === bucket.context)
+        #expect(store.pulumiResources()[bucket.internalName]?.type == bucket.type)
     }
 }

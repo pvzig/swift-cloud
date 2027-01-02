@@ -313,6 +313,10 @@ let staticLambda = AWS.Function(
 )
 ```
 
+Functions with the same target, architecture, compiler, runtime and build
+options share a release build. Each image keeps its own Dockerfile. ZIP files
+for different build configurations have separate paths under `.build/lambda`.
+
 #### API Gateway
 
 This component creates an Amazon API Gateway v2 HTTP API that routes requests to
@@ -462,6 +466,18 @@ let database = AWS.SQLDatabase(
 // Allow the function or web server to connect to the database
 function.link(database)
 ```
+
+Swift Cloud uses `databaseName` for the initial Aurora database, the linked
+name and the connection URL. If you omit it, Swift Cloud uses the stage when its
+length and characters meet [Aurora’s naming rules](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.CreateInstance.html).
+Other stages get a stable name beginning with `db` and ending in a short hash.
+Set `databaseName` explicitly if your stage is a reserved word in your engine.
+
+**Upgrading an existing stack**
+
+Earlier versions omitted the initial database property when you used the
+default. Preview the stack before deploying. If the plan replaces your cluster,
+stop and review the data migration before proceeding.
 
 #### Aurora DSQL
 

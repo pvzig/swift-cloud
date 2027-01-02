@@ -24,14 +24,40 @@ public struct Builder: Sendable {
 
     public let binaryen: Binaryen.Client
 
-    init() {
+    typealias Runner = @Sendable (String, [String], [String: String], ShellEventHandler?) async throws -> String
+    private let run: Runner
+
+    private let assetsDirectory: String
+
+    package func dockerfilePath(_ name: String) -> String {
+        Docker.Dockerfile.filePath(name, directory: assetsDirectory)
+    }
+
+    init(
+        assetsDirectory: String = Context.cloudAssetsDirectory,
+        run: @escaping Runner = { executable, arguments, environment, onEvent in
+            try await shellOut(
+                to: .name(executable), arguments: arguments, environment: environment, onEvent: onEvent
+            ).stdout
+        }
+    ) {
         binaryen = .init()
+        self.assetsDirectory = assetsDirectory
+        self.run = run
+    }
+}
+
+extension BuildOptions {
+    fileprivate func flags(scratchPath: String?) -> [String] {
+        var flags = scratchPath.map { ["--scratch-path", $0] } ?? []
+        if contains(.stripSymbols) { flags += ["-Xlinker", "-s"] }
+        return flags
     }
 }
 
 extension Builder {
     public func currentSwiftVersion() async throws -> String {
-        let (output, _) = try await shellOut(to: .name("swift"), arguments: ["--version"])
+        let output = try await run("swift", ["--version"], Files.currentEnvironment(), nil)
         let regex = Regex {
             "Swift version "
             Capture {
@@ -57,12 +83,18 @@ extension Builder {
         buildOptions: BuildOptions = [],
         runsOnAmazonLinux2: Bool = false
     ) async throws {
-        var flags = ["--static-swift-stdlib"]
-        if buildOptions.contains(.stripSymbols) {
-            flags += ["-Xlinker", "-s"]  // strip symbols
-        }
+        try await buildAmazonLinux(
+            targetName: targetName, architecture: architecture, buildOptions: buildOptions,
+            runsOnAmazonLinux2: runsOnAmazonLinux2, scratchPath: nil)
+    }
 
-        if isAmazonLinux() {
+    func buildAmazonLinux(
+        targetName: String, architecture: Architecture, buildOptions: BuildOptions,
+        runsOnAmazonLinux2: Bool, scratchPath: String?
+    ) async throws {
+        let flags = ["--static-swift-stdlib"] + buildOptions.flags(scratchPath: scratchPath)
+
+        if isAmazonLinux() && architecture == .current {
             try await buildNative(
                 targetName: targetName,
                 flags: flags
@@ -107,18 +139,15 @@ extension Builder {
     public func buildStaticLinux(
         targetName: String, architecture: Architecture = .current, buildOptions: BuildOptions = []
     ) async throws {
-        let swiftSDK: String
-        switch architecture {
-        case .arm64:
-            swiftSDK = "aarch64-swift-linux-musl"
-        case .x86:
-            swiftSDK = "x86_64-swift-linux-musl"
-        }
+        try await buildStaticLinux(
+            targetName: targetName, architecture: architecture, buildOptions: buildOptions, scratchPath: nil)
+    }
 
-        var flags = ["--swift-sdk", swiftSDK]
-        if buildOptions.contains(.stripSymbols) {
-            flags += ["-Xlinker", "-s"]  // strip symbols
-        }
+    func buildStaticLinux(
+        targetName: String, architecture: Architecture, buildOptions: BuildOptions, scratchPath: String?
+    ) async throws {
+        let flags =
+            ["--swift-sdk", architecture.swiftBuildStaticLinuxDirectory] + buildOptions.flags(scratchPath: scratchPath)
 
         try await buildNative(
             targetName: targetName,
@@ -132,18 +161,8 @@ extension Builder {
         let swiftVersion = try await currentSwiftVersion()
         let imageName: String
         switch swiftVersion {
-        case "5.10":
-            imageName = "swift:5.10-noble"
-        case "6.0":
-            imageName = "swift:6.0-noble"
-        case "6.1":
-            imageName = "swift:6.1-noble"
-        case "6.2":
-            imageName = "swift:6.2-noble"
-        case "6.3":
-            imageName = "swift:6.3-noble"
-        case "6.4":
-            imageName = "swift:6.4-noble"
+        case "5.10", "6.0", "6.1", "6.2", "6.3", "6.4":
+            imageName = "swift:\(swiftVersion)-noble"
         default:
             fatalError("Unsupported Swift version: \(swiftVersion)")
         }
@@ -233,16 +252,13 @@ extension Builder {
         if Files.fileExists(atPath: SDKResources.sourcePath) {
             environment[SDKResources.environmentKey] = SDKResources.sourcePath
         }
-        try await shellOut(
-            to: .name("swift"),
-            arguments: [
-                "build",
-                "-c", "release",
-                "--product", targetName,
-            ] + Self.buildSystemFlags + flags,
-            environment: environment,
-            onEvent: { spinner.push($0.string()) }
-        )
+        _ = try await run(
+            "swift", Self.buildArguments(targetName: targetName, flags: flags), environment,
+            { spinner.push($0.string()) })
+    }
+
+    private static func buildArguments(targetName: String, flags: [String]) -> [String] {
+        ["build", "-c", "release", "--product", targetName] + buildSystemFlags + flags
     }
 
     private func buildDocker(
@@ -256,9 +272,8 @@ extension Builder {
         let spinner = UI.spinner(label: #"Building target "\#(targetName)""#)
         defer { spinner.stop() }
 
-        let buildCommand =
-            "swift build -c release --product \(targetName) \((Self.buildSystemFlags + flags).joined(separator: " "))"
-        spinner.push(buildCommand)
+        let arguments = Self.buildArguments(targetName: targetName, flags: flags)
+        spinner.push("swift " + arguments.joined(separator: " "))
 
         let sdkEnvironment =
             Files.fileExists(atPath: SDKResources.sourcePath)
@@ -266,9 +281,10 @@ extension Builder {
                 "--env",
                 "\(SDKResources.environmentKey)=/workspace/\(SDKResources.relativeDirectory)/\(SDKResources.filename)",
             ] : []
-        try await shellOut(
-            to: .name("docker"),
-            arguments: [
+        // Pass the product name and flags as separate arguments to bash.
+        _ = try await run(
+            "docker",
+            [
                 "run",
                 "--platform", "linux/\(architecture.dockerPlatform)",
                 "--rm",
@@ -277,9 +293,9 @@ extension Builder {
             ] + sdkEnvironment + [
                 imageName,
                 "bash", "-cl",
-                "\(pre) && \(buildCommand) && \(post)",
-            ],
-            onEvent: { spinner.push($0.string()) }
+                "\(pre) && swift \"$@\" && \(post)", "swift",
+            ] + arguments,
+            Files.currentEnvironment(), { spinner.push($0.string()) }
         )
     }
 }
